@@ -35,6 +35,8 @@ namespace QuantConnect.DataLibrary.Tests
     public class QuiverInsiderTradingDataDownloaderTests
     {
         private const string Row = "P,150.25,100,500,A,D,John Smith,CEO,T,T,F,F";
+        // Written before the Name column was added
+        private const string LegacyRow = "P,150.25,100,500,A,D,CEO,T,T,F,F";
 
         private string _root;
         private string _processedUniverse;
@@ -75,6 +77,11 @@ namespace QuantConnect.DataLibrary.Tests
         [Test]
         public void PublishesOnlyRowsNoUniverseFileHoldsInThePublicationDateFile()
         {
+            // Published before the Name column was added
+            File.WriteAllLines(Path.Combine(_processedUniverse, "20261209.csv"), new[]
+            {
+                $"AAPL R735QTJ8XC9X,AAPL,,20261208,{LegacyRow}"
+            });
             // Published before upload date columns existed: in the file of its upload date
             File.WriteAllLines(Path.Combine(_processedUniverse, "20261210.csv"), new[]
             {
@@ -87,6 +94,7 @@ namespace QuantConnect.DataLibrary.Tests
             });
 
             var downloader = CreateDownloader(
+                $"20261209,,20261208,{LegacyRow}",
                 $"20261210,,20261209,{Row}",
                 $"20261210,,20261208,{Row}",
                 // Saved by an earlier run that could not publish it
@@ -104,26 +112,47 @@ namespace QuantConnect.DataLibrary.Tests
         }
 
         [Test]
-        public void SecondRunOnTheSameDayKeepsTheRowsTheFirstPublishedAndRepeatsThemWithItsOwnAtItsTime()
+        public void PublishesARowSavedBeforeTheNameColumnWithAnEmptyName()
+        {
+            var downloader = CreateDownloader($"20261211,,20261210,{LegacyRow}");
+
+            Assert.IsTrue(downloader.ProcessUniverse(new DateTime(2026, 12, 12, 7, 10, 0)));
+
+            var lines = File.ReadAllLines(Path.Combine(_outputUniverse, "20261212.csv"));
+            CollectionAssert.AreEqual(new[] { "AAPL R735QTJ8XC9X,AAPL,,20261210,P,150.25,100,500,A,D,,CEO,T,T,F,F,20261211" }, lines);
+            var result = (QuiverInsiderTradingUniverse)new QuiverInsiderTradingUniverse().Reader(null, lines[0], new DateTime(2026, 12, 12), false);
+            Assert.AreEqual(string.Empty, result.Name);
+            Assert.AreEqual("CEO", result.OfficerTitle);
+            Assert.AreEqual(true, result.IsDirector);
+            Assert.AreEqual(true, result.IsOfficer);
+            Assert.AreEqual(false, result.IsOther);
+            Assert.AreEqual(new DateTime(2026, 12, 11), result.FileDate);
+            Assert.AreEqual(new DateTime(2026, 12, 10), result.Date);
+        }
+
+        [TestCase(false, TestName = "SecondRunOnTheSameDayLeavesTheDayFileAndTheNextDayPublishesItsRows")]
+        [TestCase(true, TestName = "RunOnADayAnEarlierVersionPublishedLeavesTheDayFileAndTheNextDayPublishesItsRows")]
+        public void RunOnAPublishedDayLeavesTheDayFileAndTheNextDayPublishesItsRows(bool earlierVersionFile)
         {
             File.WriteAllLines(Path.Combine(_processedUniverse, "20261212.csv"), new[]
             {
-                $"AAPL R735QTJ8XC9X,AAPL,,20261210,{Row},20261211"
+                earlierVersionFile ? $"AAPL R735QTJ8XC9X,AAPL,,20261211,{LegacyRow}" : $"AAPL R735QTJ8XC9X,AAPL,,20261210,{Row},20261211"
             });
-
             var downloader = CreateDownloader(
                 $"20261211,,20261210,{Row}",
-                $"20261212,,20261211,{Row}");
+                $"20261212,,20261211,{LegacyRow}",
+                $"20261212,,20261212,{Row}");
 
             Assert.IsTrue(downloader.ProcessUniverse(new DateTime(2026, 12, 12, 15, 0, 0)));
+            CollectionAssert.IsEmpty(Directory.GetFiles(_outputUniverse));
 
-            CollectionAssert.AreEquivalent(new[] { "20261212.csv" }, Directory.GetFiles(_outputUniverse).Select(Path.GetFileName));
-            CollectionAssert.AreEqual(new[]
-            {
-                $"AAPL R735QTJ8XC9X,AAPL,,20261210,{Row},20261211",
-                $"AAPL R735QTJ8XC9X,AAPL,,20261210,{Row},20261211,20261212150000",
-                $"AAPL R735QTJ8XC9X,AAPL,,20261211,{Row},20261212,20261212150000"
-            }, File.ReadAllLines(Path.Combine(_outputUniverse, "20261212.csv")));
+            Assert.IsTrue(downloader.ProcessUniverse(new DateTime(2026, 12, 13, 7, 10, 0)));
+            CollectionAssert.AreEquivalent(new[] { "20261213.csv" }, Directory.GetFiles(_outputUniverse).Select(Path.GetFileName));
+            CollectionAssert.AreEqual(
+                earlierVersionFile
+                    ? new[] { $"AAPL R735QTJ8XC9X,AAPL,,20261210,{Row},20261211", $"AAPL R735QTJ8XC9X,AAPL,,20261212,{Row},20261212" }
+                    : new[] { "AAPL R735QTJ8XC9X,AAPL,,20261211,P,150.25,100,500,A,D,,CEO,T,T,F,F,20261212", $"AAPL R735QTJ8XC9X,AAPL,,20261212,{Row},20261212" },
+                File.ReadAllLines(Path.Combine(_outputUniverse, "20261213.csv")));
         }
 
         [Test]
@@ -135,7 +164,7 @@ namespace QuantConnect.DataLibrary.Tests
             });
             File.WriteAllLines(Path.Combine(_processedUniverse, "20261212.csv"), new[]
             {
-                $"AAPL R735QTJ8XC9X,AAPL,,20261211,{Row},20261212,20261212150000"
+                $"AAPL R735QTJ8XC9X,AAPL,,20261211,{Row},20261212"
             });
 
             var downloader = CreateDownloader($"20261211,,20261210,{Row}", $"20261212,,20261211,{Row}");
@@ -156,9 +185,9 @@ namespace QuantConnect.DataLibrary.Tests
             CollectionAssert.IsEmpty(Directory.GetFiles(_outputUniverse));
         }
 
-        [TestCase(false, TestName = "LiveGetsTheRowsOfASecondRunOnTheSameDay")]
-        [TestCase(true, TestName = "LiveGetsTheRowsAddedToAFileAnEarlierVersionWrote")]
-        public void LiveGetsTheRowsAddedToAFileItAlreadyRead(bool earlierVersionFile)
+        [TestCase(false, TestName = "LiveGetsTheRowsOfASecondRunOnTheSameDayTheNextDay")]
+        [TestCase(true, TestName = "LiveGetsTheRowsOfARunOnADayAnEarlierVersionPublishedTheNextDay")]
+        public void LiveGetsTheRowsOfARunOnAPublishedDayTheNextDay(bool earlierVersionFile)
         {
             var algorithmStart = new DateTime(2026, 12, 11, 23, 0, 0);
             var timeProvider = new ManualTimeProvider(new DateTime(2026, 12, 12, 7, 30, 0));
@@ -184,8 +213,16 @@ namespace QuantConnect.DataLibrary.Tests
             timeProvider.SetCurrentTimeUtc(new DateTime(2026, 12, 12, 15, 30, 0));
             received.AddRange(ReadLive(live));
 
-            // Each selection replaces the one before, so the 15:00 selection holds the day's rows along with the added one
-            CollectionAssert.AreEqual(new[] { "20261212 00:00: 20261211", "20261212 15:00: 20261211 20261212" }, received);
+            // An algorithm that starts after the second run gets the same single selection
+            var lateLive = CreateLiveEnumerator(algorithmStart, timeProvider);
+            CollectionAssert.AreEqual(new[] { "20261212 00:00: 20261211" }, ReadLive(lateLive));
+
+            Assert.IsTrue(downloader.ProcessUniverse(new DateTime(2026, 12, 13, 0, 40, 0)));
+            Deploy();
+            timeProvider.SetCurrentTimeUtc(new DateTime(2026, 12, 13, 1, 0, 0));
+            received.AddRange(ReadLive(live));
+
+            CollectionAssert.AreEqual(new[] { "20261212 00:00: 20261211", "20261213 00:00: 20261212" }, received);
         }
 
         [Test]
@@ -201,21 +238,6 @@ namespace QuantConnect.DataLibrary.Tests
             Assert.AreEqual(new DateTime(2026, 12, 11), result.FileDate);
             Assert.AreEqual(new DateTime(2026, 12, 10), result.Date);
             Assert.AreEqual("John Smith", result.Name);
-            Assert.AreEqual(false, result.IsOther);
-        }
-
-        [Test]
-        public void UniverseReaderTimesARowByItsPublicationTime()
-        {
-            var factory = new QuiverInsiderTradingUniverse();
-            var line = $"AAPL R735QTJ8XC9X,AAPL,,,{Row},20261211,20261212150000";
-
-            var result = (QuiverInsiderTradingUniverse)factory.Reader(null, line, new DateTime(2026, 12, 12), false);
-
-            Assert.AreEqual(new DateTime(2026, 12, 11, 15, 0, 0), result.Time);
-            Assert.AreEqual(new DateTime(2026, 12, 12, 15, 0, 0), result.EndTime);
-            Assert.AreEqual(new DateTime(2026, 12, 11), result.FileDate);
-            Assert.AreEqual(new DateTime(2026, 12, 10), result.Date);
             Assert.AreEqual(false, result.IsOther);
         }
 
