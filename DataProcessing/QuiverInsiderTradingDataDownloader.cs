@@ -191,20 +191,21 @@ namespace QuantConnect.DataProcessing
         }
 
         /// <summary>
-        /// Writes the fetched rows that no published universe file holds yet to the universe file of the publication date.
+        /// Writes the per-ticker rows that no published universe file holds yet to the universe file of the publication date.
         /// Live algorithms read a universe file only on its own date, so rows never go to an earlier day's file.
         /// </summary>
-        /// <param name="publicationDate">The date the rows are published, today in UTC</param>
-        /// <returns>True if the universe file was written successfully</returns>
-        public bool ProcessUniverse(DateTime publicationDate)
+        /// <param name="publicationTime">The time the rows are published, now in UTC</param>
+        /// <returns>True unless the universe file could not be written</returns>
+        public bool ProcessUniverse(DateTime publicationTime)
         {
             if (!_canCreateUniverseFiles)
             {
                 Log.Trace("QuiverInsiderTradingDataDownloader.ProcessUniverse(): Map files not available, skipping universe generation");
-                return false;
+                return true;
             }
 
             var stopwatch = Stopwatch.StartNew();
+            var publicationDate = publicationTime.Date;
             Log.Trace($"QuiverInsiderTradingDataDownloader.ProcessUniverse(): Start publishing new universe rows for {publicationDate:yyyyMMdd}");
 
             try
@@ -213,14 +214,16 @@ namespace QuantConnect.DataProcessing
                 mapFileProvider.Initialize(new DefaultDataProvider());
 
                 var processedUniverseFolder = Path.Combine(_processedDataDirectory, "universe");
-                // A second run on the same day keeps the rows the first one published
                 var processedFilePath = Path.Combine(processedUniverseFolder, $"{publicationDate:yyyyMMdd}.csv");
-                HashSet<string> universeLines = File.Exists(processedFilePath) ? [.. File.ReadAllLines(processedFilePath)] : [];
-
-                var rows = _insiderTradingByTicker
-                    .SelectMany(kvp => kvp.Value.Select(line => (Ticker: kvp.Key, UploadDate: Parse.DateTimeExact(line[..line.IndexOf(',')], "yyyyMMdd"), Line: line)))
-                    .ToList();
-                var oldestUploadDate = rows.Min(row => row.UploadDate);
+                List<string> universeLines = [];
+                var publicationTimeColumn = string.Empty;
+                if (File.Exists(processedFilePath))
+                {
+                    // A second run on the same day keeps the rows the first one published. Live algorithms may have read
+                    // them already, so the rows it adds end with their publication time, the time algorithms get them
+                    universeLines.AddRange(File.ReadAllLines(processedFilePath));
+                    publicationTimeColumn = $",{publicationTime:yyyyMMddHHmmss}";
+                }
 
                 // A row is published at or after its upload date, without the SID, which depends on the map files
                 HashSet<string> publishedRows = [];
@@ -228,44 +231,63 @@ namespace QuantConnect.DataProcessing
                 {
                     foreach (var filePath in Directory.EnumerateFiles(processedUniverseFolder, "*.csv"))
                     {
-                        if (!DateTime.TryParseExact(Path.GetFileNameWithoutExtension(filePath), "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var fileDate)
-                            || fileDate < oldestUploadDate)
+                        if (!DateTime.TryParseExact(Path.GetFileNameWithoutExtension(filePath), "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var fileDate))
                         {
                             continue;
                         }
                         foreach (var line in File.ReadAllLines(filePath))
                         {
                             var row = line[(line.IndexOf(',') + 1)..];
+                            var commas = row.Count(c => c == ',');
                             // Rows without the upload date column were published on their upload date
-                            publishedRows.Add(row.Count(c => c == ',') > 14 ? row : $"{row},{fileDate:yyyyMMdd}");
+                            publishedRows.Add(commas switch
+                            {
+                                > 15 => row[..row.LastIndexOf(',')],
+                                15 => row,
+                                _ => $"{row},{fileDate:yyyyMMdd}"
+                            });
                         }
                     }
                 }
 
-                foreach (var (ticker, uploadDate, line) in rows)
+                // The per-ticker files keep the trades earlier runs saved but could not publish, such as without map files
+                List<string> newLines = [];
+                foreach (var filePath in new[] { _processedDataDirectory, _destinationFolder }.Where(Directory.Exists).SelectMany(folder => Directory.EnumerateFiles(folder, "*.csv")))
                 {
-                    var row = $"{ticker},{line[(line.IndexOf(',') + 1)..]},{uploadDate:yyyyMMdd}";
-                    if (publishedRows.Contains(row)) continue;
-
-                    SecurityIdentifier sid;
-                    try
+                    var ticker = Path.GetFileNameWithoutExtension(filePath).ToUpperInvariant();
+                    foreach (var line in File.ReadAllLines(filePath))
                     {
-                        sid = SecurityIdentifier.GenerateEquity(ticker, Market.USA, true, mapFileProvider, uploadDate);
-                    }
-                    catch (Exception)
-                    {
-                        Log.Error($"QuiverInsiderTradingDataDownloader.ProcessUniverse(): Invalid ticker {ticker} on {uploadDate:yyyyMMdd}. Skipping line.");
-                        continue;
-                    }
+                        var firstComma = line.IndexOf(',');
+                        if (firstComma <= 0
+                            || !DateTime.TryParseExact(line[..firstComma], "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var uploadDate))
+                        {
+                            continue;
+                        }
 
-                    if (sid.Date == SecurityIdentifier.DefaultDate || sid.ToString().Contains(" 2T")) continue;
+                        var row = $"{ticker},{line[(firstComma + 1)..]},{uploadDate:yyyyMMdd}";
+                        if (!publishedRows.Add(row)) continue;
 
-                    universeLines.Add($"{sid},{row}");
+                        SecurityIdentifier sid;
+                        try
+                        {
+                            sid = SecurityIdentifier.GenerateEquity(ticker, Market.USA, true, mapFileProvider, uploadDate);
+                        }
+                        catch (Exception)
+                        {
+                            Log.Error($"QuiverInsiderTradingDataDownloader.ProcessUniverse(): Invalid ticker {ticker} on {uploadDate:yyyyMMdd}. Skipping line.");
+                            continue;
+                        }
+
+                        if (sid.Date == SecurityIdentifier.DefaultDate || sid.ToString().Contains(" 2T")) continue;
+
+                        newLines.Add($"{sid},{row}{publicationTimeColumn}");
+                    }
                 }
 
+                universeLines.AddRange(newLines.OrderBy(x => x));
                 if (universeLines.Count > 0)
                 {
-                    File.WriteAllLines(Path.Combine(_universeFolder, $"{publicationDate:yyyyMMdd}.csv"), universeLines.OrderBy(x => x));
+                    File.WriteAllLines(Path.Combine(_universeFolder, $"{publicationDate:yyyyMMdd}.csv"), universeLines);
                 }
             }
             catch (Exception e)

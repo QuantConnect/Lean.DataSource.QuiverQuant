@@ -144,12 +144,14 @@ namespace QuantConnect.DataSource
             var nameOffset = csv.Length > 15 ? 1 : 0;
             // Rows published after their upload date end with the upload date
             var uploadedDate = csv.Length > 16 ? Parse.DateTimeExact(csv[16], "yyyyMMdd") : date;
+            // Rows added to a file live algorithms may have read already end with the time they were published
+            var endTime = csv.Length > 17 ? Parse.DateTimeExact(csv[17], "yyyyMMddHHmmss") : date;
 
             var price = csv[5].IfNotNullOrEmpty<decimal?>(s => decimal.Parse(s, NumberStyles.Any, CultureInfo.InvariantCulture));
 
             return new QuiverInsiderTradingUniverse
             {
-                Time = date.AddDays(-1),
+                Time = endTime.AddDays(-1),
                 Symbol = new Symbol(SecurityIdentifier.Parse(csv[0]), csv[1]),
                 FileDate = csv[2].IfNotNullOrEmpty<DateTime?>(s => Parse.DateTimeExact(s, "yyyyMMddHHmmss"))?.AddDays(-1) ?? uploadedDate,
                 Date = csv[3].IfNotNullOrEmpty<DateTime?>(s => Parse.DateTimeExact(s, "yyyyMMdd")) ?? uploadedDate.AddDays(-1),

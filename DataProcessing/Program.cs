@@ -145,8 +145,7 @@ namespace QuantConnect.DataProcessing
                             {
                                 return false;
                             }
-                            instance.ProcessUniverse(DateTime.UtcNow.Date);
-                            return true;
+                            return instance.ProcessUniverse(DateTime.UtcNow);
                         });
                     break;
                 }

@@ -14,14 +14,20 @@
 */
 
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using NUnit.Framework;
 using NUnit.Framework.Legacy;
 using QuantConnect.Configuration;
+using QuantConnect.Data;
+using QuantConnect.Data.UniverseSelection;
 using QuantConnect.DataProcessing;
 using QuantConnect.DataSource;
+using QuantConnect.Lean.Engine.DataFeeds;
+using QuantConnect.Lean.Engine.DataFeeds.Enumerators.Factories;
+using QuantConnect.Securities;
 
 namespace QuantConnect.DataLibrary.Tests
 {
@@ -83,12 +89,13 @@ namespace QuantConnect.DataLibrary.Tests
             var downloader = CreateDownloader(
                 $"20261210,,20261209,{Row}",
                 $"20261210,,20261208,{Row}",
-                $"20261211,,20261210,{Row}",
-                $"20261212,,20261211,{Row}");
+                // Saved by an earlier run that could not publish it
+                $"20261211,,20261210,{Row}");
+            downloader.AddFetched("AAPL", $"20261212,,20261211,{Row}");
+            Assert.IsTrue(downloader.Flush());
 
-            Assert.IsTrue(downloader.ProcessUniverse(new DateTime(2026, 12, 12)));
+            Assert.IsTrue(downloader.ProcessUniverse(new DateTime(2026, 12, 12, 7, 10, 0)));
 
-            CollectionAssert.AreEquivalent(new[] { "20261212.csv" }, Directory.GetFiles(_outputUniverse).Select(Path.GetFileName));
             CollectionAssert.AreEqual(new[]
             {
                 $"AAPL R735QTJ8XC9X,AAPL,,20261210,{Row},20261211",
@@ -97,7 +104,7 @@ namespace QuantConnect.DataLibrary.Tests
         }
 
         [Test]
-        public void SecondRunOnTheSameDayKeepsTheRowsTheFirstPublished()
+        public void SecondRunOnTheSameDayKeepsTheRowsTheFirstPublishedAndTimesItsOwn()
         {
             File.WriteAllLines(Path.Combine(_processedUniverse, "20261212.csv"), new[]
             {
@@ -108,13 +115,13 @@ namespace QuantConnect.DataLibrary.Tests
                 $"20261211,,20261210,{Row}",
                 $"20261212,,20261211,{Row}");
 
-            Assert.IsTrue(downloader.ProcessUniverse(new DateTime(2026, 12, 12)));
+            Assert.IsTrue(downloader.ProcessUniverse(new DateTime(2026, 12, 12, 15, 0, 0)));
 
             CollectionAssert.AreEquivalent(new[] { "20261212.csv" }, Directory.GetFiles(_outputUniverse).Select(Path.GetFileName));
             CollectionAssert.AreEqual(new[]
             {
                 $"AAPL R735QTJ8XC9X,AAPL,,20261210,{Row},20261211",
-                $"AAPL R735QTJ8XC9X,AAPL,,20261211,{Row},20261212"
+                $"AAPL R735QTJ8XC9X,AAPL,,20261211,{Row},20261212,20261212150000"
             }, File.ReadAllLines(Path.Combine(_outputUniverse, "20261212.csv")));
         }
 
@@ -125,12 +132,62 @@ namespace QuantConnect.DataLibrary.Tests
             {
                 $"AAPL R735QTJ8XC9X,AAPL,,20261210,{Row},20261211"
             });
+            File.WriteAllLines(Path.Combine(_processedUniverse, "20261212.csv"), new[]
+            {
+                $"AAPL R735QTJ8XC9X,AAPL,,20261211,{Row},20261212,20261212150000"
+            });
 
-            var downloader = CreateDownloader($"20261211,,20261210,{Row}");
+            var downloader = CreateDownloader($"20261211,,20261210,{Row}", $"20261212,,20261211,{Row}");
 
-            Assert.IsTrue(downloader.ProcessUniverse(new DateTime(2026, 12, 12)));
+            Assert.IsTrue(downloader.ProcessUniverse(new DateTime(2026, 12, 13, 7, 10, 0)));
 
             CollectionAssert.IsEmpty(Directory.GetFiles(_outputUniverse));
+        }
+
+        [Test]
+        public void SkipsTheUniverseWithoutMapFiles()
+        {
+            Directory.Delete(Path.Combine(_root, "data", "equity"), true);
+            var downloader = CreateDownloader($"20261211,,20261210,{Row}");
+
+            Assert.IsTrue(downloader.ProcessUniverse(new DateTime(2026, 12, 12, 7, 10, 0)));
+
+            CollectionAssert.IsEmpty(Directory.GetFiles(_outputUniverse));
+        }
+
+        [TestCase(false, TestName = "LiveGetsTheRowsOfASecondRunOnTheSameDay")]
+        [TestCase(true, TestName = "LiveGetsTheRowsAddedToAFileAnEarlierVersionWrote")]
+        public void LiveGetsTheRowsAddedToAFileItAlreadyRead(bool earlierVersionFile)
+        {
+            var algorithmStart = new DateTime(2026, 12, 11, 23, 0, 0);
+            var timeProvider = new ManualTimeProvider(new DateTime(2026, 12, 12, 7, 30, 0));
+            var downloader = CreateDownloader($"20261212,,20261211,{Row}");
+            if (earlierVersionFile)
+            {
+                // Earlier versions write the rows in the file of their upload date, without the upload date column
+                File.WriteAllLines(Path.Combine(_outputUniverse, "20261212.csv"), new[] { $"AAPL R735QTJ8XC9X,AAPL,,20261211,{Row}" });
+            }
+            else
+            {
+                Assert.IsTrue(downloader.ProcessUniverse(new DateTime(2026, 12, 12, 7, 10, 0)));
+            }
+            Deploy();
+
+            var live = CreateLiveEnumerator(algorithmStart, timeProvider);
+            var received = ReadLive(live);
+
+            downloader.AddFetched("AAPL", $"20261212,,20261212,{Row}");
+            Assert.IsTrue(downloader.Flush());
+            Assert.IsTrue(downloader.ProcessUniverse(new DateTime(2026, 12, 12, 15, 0, 0)));
+            Deploy();
+            timeProvider.SetCurrentTimeUtc(new DateTime(2026, 12, 12, 15, 30, 0));
+            received.AddRange(ReadLive(live));
+
+            CollectionAssert.AreEqual(new[]
+            {
+                (new DateTime(2026, 12, 12), new DateTime(2026, 12, 11)),
+                (new DateTime(2026, 12, 12, 15, 0, 0), new DateTime(2026, 12, 12))
+            }, received.Select(data => (data.EndTime, data.Date)));
         }
 
         [Test]
@@ -149,11 +206,60 @@ namespace QuantConnect.DataLibrary.Tests
             Assert.AreEqual(false, result.IsOther);
         }
 
-        private TestDownloader CreateDownloader(params string[] lines)
+        [Test]
+        public void UniverseReaderTimesARowByItsPublicationTime()
         {
-            var downloader = new TestDownloader(Path.Combine(_root, "output"), Path.Combine(_root, "processed"));
-            downloader.Add("AAPL", lines);
-            return downloader;
+            var factory = new QuiverInsiderTradingUniverse();
+            var line = $"AAPL R735QTJ8XC9X,AAPL,,,{Row},20261211,20261212150000";
+
+            var result = (QuiverInsiderTradingUniverse)factory.Reader(null, line, new DateTime(2026, 12, 12), false);
+
+            Assert.AreEqual(new DateTime(2026, 12, 11, 15, 0, 0), result.Time);
+            Assert.AreEqual(new DateTime(2026, 12, 12, 15, 0, 0), result.EndTime);
+            Assert.AreEqual(new DateTime(2026, 12, 11), result.FileDate);
+            Assert.AreEqual(new DateTime(2026, 12, 10), result.Date);
+            Assert.AreEqual(false, result.IsOther);
+        }
+
+        private TestDownloader CreateDownloader(params string[] savedLines)
+        {
+            File.WriteAllLines(Path.Combine(_root, "processed", "quiver", "insidertrading", "aapl.csv"), savedLines);
+            return new TestDownloader(Path.Combine(_root, "output"), Path.Combine(_root, "processed"));
+        }
+
+        /// <summary>
+        /// Moves the written universe files where live algorithms and the next run read them
+        /// </summary>
+        private void Deploy()
+        {
+            var liveUniverse = Path.Combine(_root, "data", "alternative", "quiver", "insidertrading", "universe");
+            Directory.CreateDirectory(liveUniverse);
+            foreach (var filePath in Directory.GetFiles(_outputUniverse))
+            {
+                File.Copy(filePath, Path.Combine(_processedUniverse, Path.GetFileName(filePath)), true);
+                File.Copy(filePath, Path.Combine(liveUniverse, Path.GetFileName(filePath)), true);
+                File.Delete(filePath);
+            }
+        }
+
+        private static IEnumerator<BaseData> CreateLiveEnumerator(DateTime algorithmStart, ITimeProvider timeProvider)
+        {
+            var symbol = Symbol.Create("QuiverInsiderTradingUniverse", SecurityType.Base, Market.USA);
+            var config = new SubscriptionDataConfig(typeof(QuiverInsiderTradingUniverse), symbol, Resolution.Daily, TimeZones.Utc, TimeZones.Utc, false, false, false);
+            var security = new Security(symbol, SecurityExchangeHours.AlwaysOpen(TimeZones.Utc), new Cash(Currencies.USD, 0, 1),
+                SymbolProperties.GetDefault(Currencies.USD), ErrorCurrencyConverter.Instance, RegisteredSecurityDataTypesProvider.Null, new SecurityCache());
+            var request = new SubscriptionRequest(true, null, security, config, algorithmStart, algorithmStart.AddDays(2));
+            return new LiveCustomDataSubscriptionEnumeratorFactory(timeProvider, null).CreateEnumerator(request, new DefaultDataProvider());
+        }
+
+        private static List<QuiverInsiderTradingUniverse> ReadLive(IEnumerator<BaseData> live)
+        {
+            List<QuiverInsiderTradingUniverse> received = [];
+            while (live.MoveNext() && live.Current != null)
+            {
+                received.AddRange(((BaseDataCollection)live.Current).Data.Cast<QuiverInsiderTradingUniverse>());
+            }
+            return received;
         }
 
         private class TestDownloader : QuiverInsiderTradingDataDownloader
@@ -163,7 +269,10 @@ namespace QuantConnect.DataLibrary.Tests
             {
             }
 
-            public void Add(string ticker, string[] lines)
+            /// <summary>
+            /// Adds rows as <see cref="QuiverInsiderTradingDataDownloader.Run"/> does after fetching them
+            /// </summary>
+            public void AddFetched(string ticker, params string[] lines)
             {
                 _insiderTradingByTicker[ticker] = [.. lines];
             }
