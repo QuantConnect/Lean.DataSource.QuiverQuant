@@ -215,13 +215,23 @@ namespace QuantConnect.DataProcessing
 
                 var processedUniverseFolder = Path.Combine(_processedDataDirectory, "universe");
                 var processedFilePath = Path.Combine(processedUniverseFolder, $"{publicationDate:yyyyMMdd}.csv");
+                // Rows without the upload date column were published on their upload date. Rows added later also end with their publication time
+                static string WithoutPublicationTime(string row, DateTime fileDate) => row.Count(c => c == ',') switch
+                {
+                    > 15 => row[..row.LastIndexOf(',')],
+                    15 => row,
+                    _ => $"{row},{fileDate:yyyyMMdd}"
+                };
+
                 List<string> universeLines = [];
+                List<string> dayRows = [];
                 var publicationTimeColumn = string.Empty;
                 if (File.Exists(processedFilePath))
                 {
                     // A second run on the same day keeps the rows the first one published. Live algorithms may have read
                     // them already, so the rows it adds end with their publication time, the time algorithms get them
                     universeLines.AddRange(File.ReadAllLines(processedFilePath));
+                    dayRows.AddRange(universeLines.Select(line => $"{line[..line.IndexOf(',')]},{WithoutPublicationTime(line[(line.IndexOf(',') + 1)..], publicationDate)}"));
                     publicationTimeColumn = $",{publicationTime:yyyyMMddHHmmss}";
                 }
 
@@ -237,15 +247,7 @@ namespace QuantConnect.DataProcessing
                         }
                         foreach (var line in File.ReadAllLines(filePath))
                         {
-                            var row = line[(line.IndexOf(',') + 1)..];
-                            var commas = row.Count(c => c == ',');
-                            // Rows without the upload date column were published on their upload date
-                            publishedRows.Add(commas switch
-                            {
-                                > 15 => row[..row.LastIndexOf(',')],
-                                15 => row,
-                                _ => $"{row},{fileDate:yyyyMMdd}"
-                            });
+                            publishedRows.Add(WithoutPublicationTime(line[(line.IndexOf(',') + 1)..], fileDate));
                         }
                     }
                 }
@@ -280,11 +282,16 @@ namespace QuantConnect.DataProcessing
 
                         if (sid.Date == SecurityIdentifier.DefaultDate || sid.ToString().Contains(" 2T")) continue;
 
-                        newLines.Add($"{sid},{row}{publicationTimeColumn}");
+                        newLines.Add($"{sid},{row}");
                     }
                 }
 
-                universeLines.AddRange(newLines.OrderBy(x => x));
+                if (newLines.Count > 0)
+                {
+                    // Universe rows are grouped by end time, and each group replaces the selection, so the added rows come with the day's rows
+                    newLines.AddRange(dayRows);
+                }
+                universeLines.AddRange(newLines.Distinct().OrderBy(x => x).Select(x => x + publicationTimeColumn));
                 if (universeLines.Count > 0)
                 {
                     File.WriteAllLines(Path.Combine(_universeFolder, $"{publicationDate:yyyyMMdd}.csv"), universeLines);

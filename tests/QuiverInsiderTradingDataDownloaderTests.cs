@@ -104,7 +104,7 @@ namespace QuantConnect.DataLibrary.Tests
         }
 
         [Test]
-        public void SecondRunOnTheSameDayKeepsTheRowsTheFirstPublishedAndTimesItsOwn()
+        public void SecondRunOnTheSameDayKeepsTheRowsTheFirstPublishedAndRepeatsThemWithItsOwnAtItsTime()
         {
             File.WriteAllLines(Path.Combine(_processedUniverse, "20261212.csv"), new[]
             {
@@ -121,6 +121,7 @@ namespace QuantConnect.DataLibrary.Tests
             CollectionAssert.AreEqual(new[]
             {
                 $"AAPL R735QTJ8XC9X,AAPL,,20261210,{Row},20261211",
+                $"AAPL R735QTJ8XC9X,AAPL,,20261210,{Row},20261211,20261212150000",
                 $"AAPL R735QTJ8XC9X,AAPL,,20261211,{Row},20261212,20261212150000"
             }, File.ReadAllLines(Path.Combine(_outputUniverse, "20261212.csv")));
         }
@@ -183,11 +184,8 @@ namespace QuantConnect.DataLibrary.Tests
             timeProvider.SetCurrentTimeUtc(new DateTime(2026, 12, 12, 15, 30, 0));
             received.AddRange(ReadLive(live));
 
-            CollectionAssert.AreEqual(new[]
-            {
-                (new DateTime(2026, 12, 12), new DateTime(2026, 12, 11)),
-                (new DateTime(2026, 12, 12, 15, 0, 0), new DateTime(2026, 12, 12))
-            }, received.Select(data => (data.EndTime, data.Date)));
+            // Each selection replaces the one before, so the 15:00 selection holds the day's rows along with the added one
+            CollectionAssert.AreEqual(new[] { "20261212 00:00: 20261211", "20261212 15:00: 20261211 20261212" }, received);
         }
 
         [Test]
@@ -252,12 +250,16 @@ namespace QuantConnect.DataLibrary.Tests
             return new LiveCustomDataSubscriptionEnumeratorFactory(timeProvider, null).CreateEnumerator(request, new DefaultDataProvider());
         }
 
-        private static List<QuiverInsiderTradingUniverse> ReadLive(IEnumerator<BaseData> live)
+        /// <summary>
+        /// Reads the selections live gets now, each as its end time followed by the dates of its rows
+        /// </summary>
+        private static List<string> ReadLive(IEnumerator<BaseData> live)
         {
-            List<QuiverInsiderTradingUniverse> received = [];
+            List<string> received = [];
             while (live.MoveNext() && live.Current != null)
             {
-                received.AddRange(((BaseDataCollection)live.Current).Data.Cast<QuiverInsiderTradingUniverse>());
+                var selection = (BaseDataCollection)live.Current;
+                received.Add(string.Join(" ", selection.Data.Cast<QuiverInsiderTradingUniverse>().Select(data => $"{data.Date:yyyyMMdd}").Prepend($"{selection.EndTime:yyyyMMdd HH:mm}:")));
             }
             return received;
         }
