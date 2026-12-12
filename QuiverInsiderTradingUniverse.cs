@@ -142,6 +142,8 @@ namespace QuantConnect.DataSource
             var csv = line.Split(',');
             // Rows written before the Name column was added have 15 columns and no Name
             var nameOffset = csv.Length > 15 ? 1 : 0;
+            // Rows published after their upload date end with the upload date
+            var uploadedDate = csv.Length > 16 ? Parse.DateTimeExact(csv[16], "yyyyMMdd") : date;
 
             var price = csv[5].IfNotNullOrEmpty<decimal?>(s => decimal.Parse(s, NumberStyles.Any, CultureInfo.InvariantCulture));
 
@@ -149,8 +151,8 @@ namespace QuantConnect.DataSource
             {
                 Time = date.AddDays(-1),
                 Symbol = new Symbol(SecurityIdentifier.Parse(csv[0]), csv[1]),
-                FileDate = csv[2].IfNotNullOrEmpty<DateTime?>(s => Parse.DateTimeExact(s, "yyyyMMddHHmmss"))?.AddDays(-1) ?? date,
-                Date = csv[3].IfNotNullOrEmpty<DateTime?>(s => Parse.DateTimeExact(s, "yyyyMMdd")) ?? date.AddDays(-1),
+                FileDate = csv[2].IfNotNullOrEmpty<DateTime?>(s => Parse.DateTimeExact(s, "yyyyMMddHHmmss"))?.AddDays(-1) ?? uploadedDate,
+                Date = csv[3].IfNotNullOrEmpty<DateTime?>(s => Parse.DateTimeExact(s, "yyyyMMdd")) ?? uploadedDate.AddDays(-1),
                 TransactionCode = QuiverQuantCsvExtensions.ToTransactionCode(csv[4]),
                 PricePerShare = price,
                 Shares = csv[6].IfNotNullOrEmpty<decimal?>(s => decimal.Parse(s, NumberStyles.Any, CultureInfo.InvariantCulture)),
