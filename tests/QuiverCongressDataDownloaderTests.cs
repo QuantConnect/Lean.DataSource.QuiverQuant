@@ -15,13 +15,20 @@
 */
 
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
 using NUnit.Framework;
 using NUnit.Framework.Legacy;
 using QuantConnect.Configuration;
+using QuantConnect.Data;
+using QuantConnect.Data.UniverseSelection;
 using QuantConnect.DataProcessing;
+using QuantConnect.DataSource;
+using QuantConnect.Lean.Engine.DataFeeds;
+using QuantConnect.Lean.Engine.DataFeeds.Enumerators.Factories;
+using QuantConnect.Securities;
 
 namespace QuantConnect.DataLibrary.Tests
 {
@@ -114,18 +121,64 @@ namespace QuantConnect.DataLibrary.Tests
         }
 
         [Test]
-        public void SecondRunOnADayAddsToTheFileTheFirstDelivered()
+        public void SecondRunOnADayWritesTomorrowsFile()
         {
-            var first = $"{Sid},AAPL,{Row("20261210", "20261209", "Jane Doe")}";
             Deliver("aapl.csv", Line("20261211", "20261210", "20261209", "Jane Doe"));
-            Deliver(Path.Combine("universe", "20261211.csv"), first);
+            Deliver(Path.Combine("universe", "20261211.csv"), $"{Sid},AAPL,{Row("20261210", "20261209", "Jane Doe")}");
 
             Process("20261211",
                 Trade("2026-12-09", "2026-12-10", "2026-12-10", "Jane Doe"),
                 Trade("2026-12-10", "2026-12-11", "2026-12-11", "John Roe"));
 
-            CollectionAssert.AreEquivalent(new[] { first, $"{Sid},AAPL,{Row("20261211", "20261210", "John Roe")}" },
+            // Live drops rows added to a file it read, so they go to the file it reads next
+            CollectionAssert.AreEqual(new[] { "20261212.csv" }, UniverseFiles(_output));
+            CollectionAssert.AreEqual(new[]
+            {
+                Line("20261211", "20261210", "20261209", "Jane Doe"),
+                Line("20261212", "20261211", "20261210", "John Roe")
+            }, Read(_output, "aapl.csv"));
+        }
+
+        [Test]
+        public void DailyRunAddsATradeUploadedAfterTheLastRunOnItsDay()
+        {
+            Deliver("aapl.csv", Line("20261210", "20261210", "20261209", "Jane Doe"));
+            Deliver(Path.Combine("universe", "20261210.csv"), $"{Sid},AAPL,{Row("20261210", "20261209", "Jane Doe")}");
+
+            // Uploaded on the last delivered day, after that day's run
+            Process("20261211", Trade("2026-12-09", "2026-12-10", "2026-12-10", "John Roe"));
+
+            CollectionAssert.AreEqual(new[] { $"{Sid},AAPL,{Row("20261210", "20261209", "John Roe")}" },
                 Read(_output, Path.Combine("universe", "20261211.csv")));
+        }
+
+        [Test]
+        public void LiveGetsWhatABacktestGets()
+        {
+            var timeProvider = new ManualTimeProvider(new DateTime(2026, 12, 10, 13, 0, 0));
+            Deliver("aapl.csv", Line("20261210", "20261210", "20261209", "Jane Doe"));
+            Deliver(Path.Combine("universe", "20261210.csv"), $"{Sid},AAPL,{Row("20261210", "20261209", "Jane Doe")}");
+            Publish();
+            var live = CreateLiveEnumerator(new DateTime(2026, 12, 10, 12, 0, 0), timeProvider);
+            var received = ReadLive(live);
+
+            // The day's run, then a second run the same day with a trade uploaded after the first
+            Process("20261211", Trade("2026-12-10", "2026-12-11", "2026-12-11", "John Roe"));
+            Publish();
+            timeProvider.SetCurrentTimeUtc(new DateTime(2026, 12, 11, 13, 0, 0));
+            received.AddRange(ReadLive(live));
+            Process("20261211", Trade("2026-12-10", "2026-12-11", "2026-12-11", "John Roe"),
+                Trade("2026-12-11", "2026-12-11", "2026-12-11", "Ann Poe"));
+            Publish();
+            timeProvider.SetCurrentTimeUtc(new DateTime(2026, 12, 11, 23, 0, 0));
+            received.AddRange(ReadLive(live));
+            timeProvider.SetCurrentTimeUtc(new DateTime(2026, 12, 12, 1, 0, 0));
+            received.AddRange(ReadLive(live));
+
+            CollectionAssert.AreEqual(new[] { "20261211 00:00: Jane Doe", "20261212 00:00: John Roe", "20261213 00:00: Ann Poe" }, received);
+            // A backtest reads every file as published
+            CollectionAssert.AreEqual(new[] { "20261210.csv", "20261211.csv", "20261212.csv" },
+                Directory.GetFiles(Path.Combine(_root, "data", "alternative", "quiver", "congresstrading", "universe")).Select(Path.GetFileName).OrderBy(x => x));
         }
 
         [Test]
@@ -145,6 +198,56 @@ namespace QuantConnect.DataLibrary.Tests
             using var downloader = new QuiverCongressDataDownloader(Path.Combine(_root, "output"), Path.Combine(_root, "processed"), "token");
             Assert.IsTrue(downloader.Process($"[{string.Join(",", trades)}]",
                 DateTime.ParseExact(today, "yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture)));
+        }
+
+        /// <summary>
+        /// Moves the run's files where live algorithms and the next run read them
+        /// </summary>
+        private void Publish()
+        {
+            var live = Path.Combine(_root, "data", "alternative", "quiver", "congresstrading");
+            foreach (var path in Directory.GetFiles(_processed, "*.csv", SearchOption.AllDirectories)
+                .Concat(Directory.Exists(_output) ? Directory.GetFiles(_output, "*.csv", SearchOption.AllDirectories) : []))
+            {
+                var name = Path.GetRelativePath(path.StartsWith(_output) ? _output : _processed, path);
+                foreach (var target in new[] { Path.Combine(_processed, name), Path.Combine(live, name) })
+                {
+                    Directory.CreateDirectory(Path.GetDirectoryName(target));
+                    if (path != target)
+                    {
+                        File.Copy(path, target, true);
+                    }
+                }
+                if (path.StartsWith(_output))
+                {
+                    File.Delete(path);
+                }
+            }
+        }
+
+        private static IEnumerator<BaseData> CreateLiveEnumerator(DateTime algorithmStart, ITimeProvider timeProvider)
+        {
+            var symbol = Symbol.Create("QuiverQuantCongressUniverse", SecurityType.Base, Market.USA);
+            var config = new SubscriptionDataConfig(typeof(QuiverQuantCongressUniverse), symbol, Resolution.Daily, TimeZones.Utc, TimeZones.Utc, false, false, false);
+            var security = new Security(symbol, SecurityExchangeHours.AlwaysOpen(TimeZones.Utc), new Cash(Currencies.USD, 0, 1),
+                SymbolProperties.GetDefault(Currencies.USD), ErrorCurrencyConverter.Instance, RegisteredSecurityDataTypesProvider.Null, new SecurityCache());
+            var request = new SubscriptionRequest(true, null, security, config, algorithmStart, algorithmStart.AddDays(5));
+            return new LiveCustomDataSubscriptionEnumeratorFactory(timeProvider, null).CreateEnumerator(request, new DefaultDataProvider());
+        }
+
+        /// <summary>
+        /// The selections live gets now, each as its end time and the members of its rows
+        /// </summary>
+        private static List<string> ReadLive(IEnumerator<BaseData> live)
+        {
+            List<string> received = [];
+            while (live.MoveNext() && live.Current != null)
+            {
+                var selection = (BaseDataCollection)live.Current;
+                received.Add(string.Join(", ", selection.Data.Cast<QuiverQuantCongressUniverse>().Select(x => x.Representative))
+                    .Insert(0, $"{selection.EndTime:yyyyMMdd HH:mm}: "));
+            }
+            return received;
         }
 
         private void Deliver(string name, params string[] lines)

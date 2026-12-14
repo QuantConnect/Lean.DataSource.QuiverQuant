@@ -43,6 +43,8 @@ namespace QuantConnect.DataProcessing
 
         private readonly string _processedFolder;
 
+        private const int LookbackDays = 7;
+
         /// <summary>
         /// Creates a new instance of <see cref="QuiverCongress"/>
         /// </summary>
@@ -103,8 +105,10 @@ namespace QuantConnect.DataProcessing
 
                 // Quiver rewrites its history in bulk (every House trade was re-modified on 2023-11-16 and again on
                 // 2025-05-20, upload times reset with it), so the first build dates a trade the NYSE trading day after
-                // its filing. After that a run adds the trades uploaded since the last delivered day and dates them
-                // with itself, the day live first gets them, so a delivered row never moves and none lands in a past file.
+                // its filing. After that a run adds the trades it finds undelivered and dates them with the first day
+                // whose universe file live has not read: today, or tomorrow once today's file is delivered, since live
+                // drops rows added to a file it read. A delivered row never moves and none lands in a past file.
+                var day = File.Exists(Path.Combine(_processedFolder, "universe", $"{today:yyyyMMdd}.csv")) ? today.AddDays(1) : today;
                 var dated = lastDate == null
                     ? trades.Select(x =>
                     {
@@ -112,8 +116,9 @@ namespace QuantConnect.DataProcessing
                         x.UploadDate = ExchangeHours.GetNextTradingDay(x.ReportDate.Value.Date);
                         return (Date: x.UploadDate.Value, Trade: x);
                     }).Where(x => x.Date < today)
-                    // On or after: trades Quiver uploads on the last delivered day after that run are not delivered yet
-                    : trades.Where(x => x.UploadDate >= lastDate).Select(x => (Date: today, Trade: x));
+                    // A week back from the last delivered day, so trades uploaded after a run or during a failed one are
+                    // added; delivered ones are skipped below
+                    : trades.Where(x => x.UploadDate >= lastDate.Value.AddDays(-LookbackDays)).Select(x => (Date: day, Trade: x));
 
                 var congressTradesByDate = dated
                     .Where(x => !delivered.TryGetValue(Normalize(x.Trade.Ticker), out var rows) || !rows.ContainsKey(Identity(x.Trade.ToString())))
@@ -133,7 +138,7 @@ namespace QuantConnect.DataProcessing
                         }
                         return values;
                     });
-                Log.Trace($"QuiverCongressDataDownloader.Run(): {(lastDate == null ? "First build" : $"Adding trades uploaded on or after {lastDate:yyyyMMdd}")}: {congressTradesByDate.Sum(x => x.Value.Count)} trades");
+                Log.Trace($"QuiverCongressDataDownloader.Run(): {(lastDate == null ? "First build" : $"Adding trades uploaded since {lastDate.Value.AddDays(-LookbackDays):yyyyMMdd} on {day:yyyyMMdd}")}: {congressTradesByDate.Sum(x => x.Value.Count)} trades");
 
                 var mapFileProvider = new LocalZipMapFileProvider();
                 mapFileProvider.Initialize(new DefaultDataProvider());
@@ -172,7 +177,7 @@ namespace QuantConnect.DataProcessing
 
                     if (universeCsvContents.Any())
                     {
-                        // A second run on a day adds to the file the first one delivered
+                        // A second run on a day adds to the file the first one delivered for tomorrow
                         var deliveredUniverse = Path.Combine(_processedFolder, "universe", $"{processDate:yyyyMMdd}.csv");
                         if (File.Exists(deliveredUniverse))
                         {
