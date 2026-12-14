@@ -45,6 +45,9 @@ namespace QuantConnect.DataProcessing
 
         private const int LookbackDays = 7;
 
+        // Days Quiver re-uploaded its whole House history
+        private static readonly HashSet<DateTime> BulkUploadDays = [new(2023, 11, 16), new(2025, 5, 20)];
+
         /// <summary>
         /// Creates a new instance of <see cref="QuiverCongress"/>
         /// </summary>
@@ -103,9 +106,9 @@ namespace QuantConnect.DataProcessing
                 var delivered = ReadDeliveredRows();
                 var lastDate = LastDeliveredDate();
 
-                // Quiver rewrites its history in bulk (every House trade was re-modified on 2023-11-16 and again on
-                // 2025-05-20, upload times reset with it), so the first build dates a trade the NYSE trading day after
-                // its filing. After that a run adds the trades it finds undelivered and dates them with its own day.
+                // The first build dates a trade when it was both public and in Quiver: the later of the NYSE trading
+                // day after its filing and its upload. Quiver re-modified every House trade on its bulk days, resetting
+                // their upload times, so those trades are dated by the filing alone. After that a run adds the trades it finds undelivered and dates them with its own day.
                 // A delivered row never moves and none lands in a past file.
                 if (lastDate != null && File.Exists(Path.Combine(_processedFolder, "universe", $"{today:yyyyMMdd}.csv")))
                 {
@@ -116,8 +119,11 @@ namespace QuantConnect.DataProcessing
                 var dated = lastDate == null
                     ? trades.Select(x =>
                     {
-                        // RecordDate is read as the upload date: the reset upload times would date a 2016 trade 2025
-                        x.UploadDate = ExchangeHours.GetNextTradingDay(x.ReportDate.Value.Date);
+                        // RecordDate is read as the upload date
+                        var filedDay = ExchangeHours.GetNextTradingDay(x.ReportDate.Value.Date);
+                        x.UploadDate = x.UploadDate is { } uploaded && !BulkUploadDays.Contains(uploaded.Date) && uploaded.Date > filedDay
+                            ? uploaded.Date
+                            : filedDay;
                         return (Date: x.UploadDate.Value, Trade: x);
                     }).Where(x => x.Date < today)
                     // A week back from the last delivered day, so trades uploaded after a run or during a failed one are

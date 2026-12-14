@@ -111,6 +111,20 @@ namespace QuantConnect.DataLibrary.Tests
         }
 
         [Test]
+        public void FirstBuildDatesATradeUploadedLateByItsUpload()
+        {
+            Process("20261214",
+                Trade("2026-11-06", "2026-11-06", "2026-11-06", "Jane Doe"),
+                Trade("2026-11-25", "2026-12-11", "2026-12-11", "John Roe"));
+
+            CollectionAssert.AreEqual(new[]
+            {
+                Line("20261109", "20261109", "20261106", "Jane Doe"),
+                Line("20261211", "20261211", "20261125", "John Roe")
+            }, Read(_output, "aapl.csv"));
+        }
+
+        [Test]
         public void DailyRunDatesNewTradesWithItselfAndKeepsTheDeliveredRows()
         {
             Deliver("aapl.csv", Line("20261209", "20261208", "20261205", "Jane Doe"));
