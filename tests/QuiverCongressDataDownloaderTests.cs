@@ -57,6 +57,18 @@ namespace QuantConnect.DataLibrary.Tests
             {
                 writer.Write("19980102,aapl,Q\n20501231,aapl,Q\n");
             }
+            using (var zip = ZipFile.Open(Path.Combine(mapFiles, "map_files_20261201.zip"), ZipArchiveMode.Update))
+            {
+                // KAL maps until 2010, then names a security whose history starts before 1998
+                using (var writer = new StreamWriter(zip.CreateEntry("kal.csv").Open()))
+                {
+                    writer.Write("19980102,kal,Q\n20100101,kal,Q\n");
+                }
+                using (var writer = new StreamWriter(zip.CreateEntry("xyz.csv").Open()))
+                {
+                    writer.Write("19950103,xyz,Q\n20150101,xyz,Q\n20501231,kal,Q\n");
+                }
+            }
 
             var marketHours = FindLeanMarketHours();
             if (marketHours == null)
@@ -121,22 +133,43 @@ namespace QuantConnect.DataLibrary.Tests
         }
 
         [Test]
-        public void SecondRunOnADayWritesTomorrowsFile()
+        public void SecondRunOnADayWritesNothingAndTheNextDayAddsItsTrades()
         {
             Deliver("aapl.csv", Line("20261211", "20261210", "20261209", "Jane Doe"));
             Deliver(Path.Combine("universe", "20261211.csv"), $"{Sid},AAPL,{Row("20261210", "20261209", "Jane Doe")}");
+            string[] trades = [Trade("2026-12-09", "2026-12-10", "2026-12-10", "Jane Doe"), Trade("2026-12-10", "2026-12-11", "2026-12-11", "John Roe")];
 
-            Process("20261211",
-                Trade("2026-12-09", "2026-12-10", "2026-12-10", "Jane Doe"),
-                Trade("2026-12-10", "2026-12-11", "2026-12-11", "John Roe"));
+            // Live drops rows added to a file it read
+            Process("20261211", trades);
+            CollectionAssert.IsEmpty(UniverseFiles(_output));
 
-            // Live drops rows added to a file it read, so they go to the file it reads next
+            Process("20261212", trades);
             CollectionAssert.AreEqual(new[] { "20261212.csv" }, UniverseFiles(_output));
             CollectionAssert.AreEqual(new[]
             {
                 Line("20261211", "20261210", "20261209", "Jane Doe"),
                 Line("20261212", "20261211", "20261210", "John Roe")
             }, Read(_output, "aapl.csv"));
+        }
+
+        [Test]
+        public void UnmappedDateLeavesOutOnlyItsRow()
+        {
+            string[] trades =
+            [
+                Trade("2005-03-01", "2025-05-20", "2025-05-20", "Jane Doe", "KAL"),
+                Trade("2020-03-02", "2025-05-20", "2025-05-20", "John Roe", "KAL")
+            ];
+            Process("20261214", trades);
+
+            CollectionAssert.AreEqual(new[] { Line("20050302", "20050302", "20050301", "Jane Doe") }, Read(_output, "kal.csv"));
+            Directory.CreateDirectory(_processed);
+            Publish();
+
+            // A daily run with the same response finds the mappable row delivered and still cannot map the other
+            Process("20261215", trades);
+            Assert.IsFalse(File.Exists(Path.Combine(_output, "kal.csv")));
+            CollectionAssert.IsEmpty(UniverseFiles(_output));
         }
 
         [Test]
@@ -167,13 +200,19 @@ namespace QuantConnect.DataLibrary.Tests
             Publish();
             timeProvider.SetCurrentTimeUtc(new DateTime(2026, 12, 11, 13, 0, 0));
             received.AddRange(ReadLive(live));
-            Process("20261211", Trade("2026-12-10", "2026-12-11", "2026-12-11", "John Roe"),
-                Trade("2026-12-11", "2026-12-11", "2026-12-11", "Ann Poe"));
+            string[] trades = [Trade("2026-12-10", "2026-12-11", "2026-12-11", "John Roe"), Trade("2026-12-11", "2026-12-11", "2026-12-11", "Ann Poe")];
+            Process("20261211", trades);
             Publish();
             timeProvider.SetCurrentTimeUtc(new DateTime(2026, 12, 11, 23, 0, 0));
             received.AddRange(ReadLive(live));
-            timeProvider.SetCurrentTimeUtc(new DateTime(2026, 12, 12, 1, 0, 0));
-            received.AddRange(ReadLive(live));
+            // The next day's run adds what the second one found
+            Process("20261212", trades);
+            Publish();
+            foreach (var time in new[] { new DateTime(2026, 12, 12, 13, 0, 0), new DateTime(2026, 12, 13, 1, 0, 0) })
+            {
+                timeProvider.SetCurrentTimeUtc(time);
+                received.AddRange(ReadLive(live));
+            }
 
             CollectionAssert.AreEqual(new[] { "20261211 00:00: Jane Doe", "20261212 00:00: John Roe", "20261213 00:00: Ann Poe" }, received);
             // A backtest reads every file as published
@@ -267,8 +306,8 @@ namespace QuantConnect.DataLibrary.Tests
                 : [];
         }
 
-        private static string Trade(string filed, string uploaded, string modified, string name) => $$"""
-            {"Ticker": "AAPL", "TickerType": "ST", "Traded": "2026-10-30", "Transaction": "Purchase",
+        private static string Trade(string filed, string uploaded, string modified, string name, string ticker = "AAPL") => $$"""
+            {"Ticker": "{{ticker}}", "TickerType": "ST", "Traded": "2026-10-30", "Transaction": "Purchase",
              "Trade_Size_USD": "$1,001 - $15,000", "Name": "{{name}}", "Filed": "{{filed}}", "Party": "Democratic",
              "District": "5.0", "Chamber": "House", "Quiver_Upload_Time": "{{uploaded}}", "State": "Texas",
              "last_modified": "{{modified}}"}
