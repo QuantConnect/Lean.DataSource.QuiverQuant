@@ -40,7 +40,10 @@ namespace QuantConnect.DataProcessing
         private readonly string _destinationFolder;
         private readonly string _universeFolder;
         private readonly string _processedDataDirectory;
+        // The fetched rows of each ticker, without the column of the day they become available
         private readonly Dictionary<string, HashSet<string>> _cnbcByTicker = [];
+        // The rows this run adds, by ticker, as written to the ticker files
+        private readonly Dictionary<string, List<string>> _added = [];
 
         /// <summary>
         /// Creates a new instance of <see cref="QuiverCNBC"/>
@@ -84,46 +87,7 @@ namespace QuantConnect.DataProcessing
                     return false;
                 }
 
-                var cnbcByDate = JsonConvert.DeserializeObject<List<RawCNBC>>(quiverCnbcData, _jsonSerializerSettings);
-
-                foreach (var cnbc in cnbcByDate)
-                {
-                    var ticker = cnbc.Ticker;
-                    if (ticker == null)
-                    {
-                        Log.Error($"QuiverCNBCDataDownloader.Run(): Null value for Ticker on {processDate:yyyyMMdd}");
-                        continue;
-                    }
-
-                    ticker = ticker.Split(':').Last().Replace("\"", string.Empty).ToUpperInvariant().Trim();
-                    // Strip characters not allowed in tickers (only letters, digits, and mid-string dots are valid)
-                    ticker = Regex.Replace(ticker, @"[^A-Z0-9.]", string.Empty);
-                    ticker = ticker.Trim('.');
-
-                    // Validate: must be non-empty, only letters/digits/dots, dot not at start or end
-                    if (!Regex.IsMatch(ticker, @"^[A-Z0-9][A-Z0-9.]*[A-Z0-9]$") && !Regex.IsMatch(ticker, @"^[A-Z0-9]$"))
-                    {
-                        Log.Trace($"QuiverCNBCDataDownloader.Run(): Skipping invalid ticker '{ticker}' on {processDate:yyyyMMdd}");
-                        continue;
-                    }
-
-                    var note = SanitizeCsv(cnbc.Notes);
-                    var traders = SanitizeCsv(cnbc.Traders);
-                    var curRow = $"{cnbc.Direction.ToCsv()},{traders},{note}";
-                    var uploadDate = cnbc.UploadDate?.Date ?? processDate;
-                    // csv[0] is always the uploadDate. csv[1] (adviceDate) is omitted when it equals uploadDate;
-                    // Reader falls back to uploadedDate in that case.
-                    var adviceDateCol = uploadDate == processDate
-                        ? string.Empty
-                        : $"{processDate:yyyyMMdd}";
-                    var line = $"{uploadDate:yyyyMMdd},{adviceDateCol},{curRow}";
-
-                    if (!_cnbcByTicker.TryGetValue(ticker, out var lines))
-                    {
-                        _cnbcByTicker[ticker] = lines = [];
-                    }
-                    lines.Add(line);
-                }
+                AddFetched(quiverCnbcData, processDate);
             }
             catch (Exception e) when (e is not UnauthorizedAccessException)
             {
@@ -136,10 +100,56 @@ namespace QuantConnect.DataProcessing
         }
 
         /// <summary>
-        /// Writes every accumulated per-ticker batch to disk, merging with any pre-existing file.
+        /// Accumulates per ticker the rows of a live/cnbc response.
         /// </summary>
+        /// <param name="quiverCnbcData">The response</param>
+        /// <param name="processDate">The date it was fetched for: the day of the advice</param>
+        public void AddFetched(string quiverCnbcData, DateTime processDate)
+        {
+            var cnbcByDate = JsonConvert.DeserializeObject<List<RawCNBC>>(quiverCnbcData, _jsonSerializerSettings);
+
+            foreach (var cnbc in cnbcByDate)
+            {
+                var ticker = cnbc.Ticker;
+                if (ticker == null)
+                {
+                    Log.Error($"QuiverCNBCDataDownloader.Run(): Null value for Ticker on {processDate:yyyyMMdd}");
+                    continue;
+                }
+
+                ticker = ticker.Split(':').Last().Replace("\"", string.Empty).ToUpperInvariant().Trim();
+                // Strip characters not allowed in tickers (only letters, digits, and mid-string dots are valid)
+                ticker = Regex.Replace(ticker, @"[^A-Z0-9.]", string.Empty);
+                ticker = ticker.Trim('.');
+
+                // Validate: must be non-empty, only letters/digits/dots, dot not at start or end
+                if (!Regex.IsMatch(ticker, @"^[A-Z0-9][A-Z0-9.]*[A-Z0-9]$") && !Regex.IsMatch(ticker, @"^[A-Z0-9]$"))
+                {
+                    Log.Trace($"QuiverCNBCDataDownloader.Run(): Skipping invalid ticker '{ticker}' on {processDate:yyyyMMdd}");
+                    continue;
+                }
+
+                var note = SanitizeCsv(cnbc.Notes);
+                var traders = SanitizeCsv(cnbc.Traders);
+                var curRow = $"{cnbc.Direction.ToCsv()},{traders},{note}";
+                // The row's first column is the day it becomes available, not the advice day, so the advice day is kept
+                var line = $"{processDate:yyyyMMdd},{curRow}";
+
+                if (!_cnbcByTicker.TryGetValue(ticker, out var lines))
+                {
+                    _cnbcByTicker[ticker] = lines = [];
+                }
+                lines.Add(line);
+            }
+        }
+
+        /// <summary>
+        /// Appends the fetched rows that no ticker file holds yet, dated the day they become available.
+        /// </summary>
+        /// <param name="availableDate">The UTC day the rows become available: the day after the run, since live
+        /// reads a day's universe file from its start and drops rows added to a file it read</param>
         /// <returns>True on success</returns>
-        public bool Flush()
+        public bool Flush(DateTime availableDate)
         {
             if (_cnbcByTicker.Count == 0)
             {
@@ -151,7 +161,7 @@ namespace QuantConnect.DataProcessing
             {
                 foreach (var kvp in _cnbcByTicker)
                 {
-                    SaveContentToFile(_destinationFolder, kvp.Key, kvp.Value);
+                    SaveContentToFile(kvp.Key, kvp.Value, availableDate);
                 }
             }
             catch (Exception e)
@@ -163,80 +173,51 @@ namespace QuantConnect.DataProcessing
         }
 
         /// <summary>
-        /// Regenerates the universe files keyed by upload date by reading every per-ticker file.
+        /// Writes the rows this run added to the universe file of the day they become available. Earlier files are
+        /// never rewritten: their rows reached live algorithms on their day.
         /// </summary>
-        /// <returns>True if the universe files were regenerated successfully</returns>
-        public bool ProcessUniverse()
+        /// <param name="availableDate">The UTC day the rows become available, as given to <see cref="Flush"/></param>
+        /// <returns>True if the universe file was written or there was nothing to add</returns>
+        public bool ProcessUniverse(DateTime availableDate)
         {
             if (!_canCreateUniverseFiles)
             {
                 Log.Trace($"QuiverCNBCDataDownloader.ProcessUniverse(): Map files not available, skipping universe generation");
                 return false;
             }
-
-            var stopwatch = Stopwatch.StartNew();
-            Log.Trace($"QuiverCNBCDataDownloader.ProcessUniverse(): Start regenerating universe files by upload date");
+            if (_added.Count == 0)
+            {
+                Log.Trace("QuiverCNBCDataDownloader.ProcessUniverse(): No new rows");
+                return true;
+            }
 
             try
             {
                 var mapFileProvider = new LocalZipMapFileProvider();
                 mapFileProvider.Initialize(new DefaultDataProvider());
 
-                Dictionary<DateTime, HashSet<string>> dataByUploadDate = [];
-
-                void processFile(string filePath)
+                var name = $"{availableDate:yyyyMMdd}.csv";
+                // A second run on a day adds to the file the first one delivered; live has not read it yet
+                var delivered = Path.Combine(_processedDataDirectory, "universe", name);
+                HashSet<string> lines = File.Exists(delivered) ? [.. File.ReadAllLines(delivered).Where(x => !string.IsNullOrWhiteSpace(x))] : [];
+                foreach (var (ticker, rows) in _added)
                 {
-                    var ticker = Path.GetFileNameWithoutExtension(filePath).ToUpperInvariant();
-                    foreach (var line in File.ReadAllLines(filePath))
+                    var sid = SecurityIdentifier.GenerateEquity(ticker, Market.USA, true, mapFileProvider, availableDate);
+                    foreach (var row in rows)
                     {
-                        var firstComma = line.IndexOf(',');
-                        if (firstComma <= 0) continue;
-
-                        var uploadDateStr = line[..firstComma];
-                        if (!DateTime.TryParseExact(uploadDateStr, "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal, out var uploadDate))
-                        {
-                            continue;
-                        }
-                        var rest = line[(firstComma + 1)..];
-
-                        if (!dataByUploadDate.TryGetValue(uploadDate, out var data))
-                        {
-                            dataByUploadDate[uploadDate] = data = [];
-                        }
-
-                        var sid = SecurityIdentifier.GenerateEquity(ticker, Market.USA, true, mapFileProvider, uploadDate);
-                        data.Add($"{sid},{ticker},{rest}");
+                        lines.Add($"{sid},{ticker},{row[(row.IndexOf(',') + 1)..]}");
                     }
                 }
-
-                if (Directory.Exists(_processedDataDirectory))
-                {
-                    Directory.EnumerateFiles(_processedDataDirectory, "*.csv").DoForEach(processFile);
-                }
-                Directory.EnumerateFiles(_destinationFolder, "*.csv").DoForEach(processFile);
-
-                dataByUploadDate.DoForEach(kvp =>
-                {
-                    var filePath = Path.Combine(_universeFolder, $"{kvp.Key:yyyyMMdd}.csv");
-                    File.WriteAllLines(filePath, kvp.Value.OrderBy(x => x));
-                });
+                File.WriteAllLines(Path.Combine(_universeFolder, name), lines.OrderBy(x => x));
             }
             catch (Exception e)
             {
                 Log.Error(e);
                 return false;
             }
-
-            Log.Trace($"QuiverCNBCDataDownloader.ProcessUniverse(): Finished in {stopwatch.Elapsed.ToStringInvariant(null)}");
             return true;
         }
 
-        /// <summary>
-        /// Saves per-ticker contents to disk, merging with any pre-existing file
-        /// </summary>
-        /// <param name="destinationFolder">Final destination of the data</param>
-        /// <param name="name">file name</param>
-        /// <param name="contents">Contents to write</param>
         private static string SanitizeCsv(string value)
         {
             if (string.IsNullOrEmpty(value))
@@ -246,29 +227,58 @@ namespace QuantConnect.DataProcessing
             return value.Replace(",", string.Empty).Replace("\r", string.Empty).Replace("\n", string.Empty).Trim();
         }
 
-        private void SaveContentToFile(string destinationFolder, string name, IEnumerable<string> contents)
+        /// <summary>
+        /// Appends to a ticker's file the fetched rows it does not hold yet; the rows it holds keep their day.
+        /// </summary>
+        /// <param name="name">File name (ticker)</param>
+        /// <param name="contents">Fetched rows, without the day they become available</param>
+        /// <param name="availableDate">The day the new rows become available</param>
+        private void SaveContentToFile(string name, IEnumerable<string> contents, DateTime availableDate)
         {
+            var ticker = name.ToUpperInvariant();
             name = name.ToLowerInvariant();
-            var finalPath = Path.Combine(destinationFolder, $"{name}.csv");
-            var filePath = Path.Combine(_processedDataDirectory, $"{name}.csv");
+            var finalPath = Path.Combine(_destinationFolder, $"{name}.csv");
+            var existingPath = Path.Combine(_processedDataDirectory, $"{name}.csv");
 
-            HashSet<string> lines = [.. contents];
-            foreach (var path in new[] { filePath, finalPath })
+            List<string> lines = [];
+            foreach (var path in new[] { existingPath, finalPath })
             {
                 if (File.Exists(path))
                 {
-                    foreach (var line in File.ReadAllLines(path))
-                    {
-                        lines.Add(line);
-                    }
+                    lines.AddRange(File.ReadAllLines(path).Where(x => !string.IsNullOrWhiteSpace(x)));
                 }
             }
+            var held = lines.Select(Identity).ToHashSet();
 
-            var finalLines = lines
+            var added = contents
+                .Select(x => $"{availableDate:yyyyMMdd},{x}")
+                .Where(x => !held.Contains(Identity(x)))
+                .ToList();
+            if (added.Count == 0)
+            {
+                return;
+            }
+            _added[ticker] = added;
+
+            var finalLines = lines.Distinct().Concat(added)
                 .OrderBy(x => DateTime.ParseExact(x.Split(',')[0], "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal))
                 .ToList();
 
             File.WriteAllLines(finalPath, finalLines);
+        }
+
+        /// <summary>
+        /// A row without the day it became available. Earlier versions left out the advice day when it was the
+        /// upload day, the first column then.
+        /// </summary>
+        private static string Identity(string line)
+        {
+            var columns = line.Split(',');
+            if (columns[1].Length == 0)
+            {
+                columns[1] = columns[0];
+            }
+            return string.Join(",", columns.Skip(1));
         }
 
         private class RawCNBC: QuiverCNBC
@@ -285,13 +295,6 @@ namespace QuantConnect.DataProcessing
             /// </summary>
             [JsonProperty(PropertyName = "Ticker")]
             public string Ticker { get; set; }
-
-            /// <summary>
-            /// The date this data was uploaded to QuiverQuant's database
-            /// </summary>
-            [JsonProperty(PropertyName = "upload_time")]
-            [JsonConverter(typeof(DateTimeJsonConverter), "yyyy-MM-dd")]
-            public DateTime? UploadDate { get; set; }
         }
 
     }
