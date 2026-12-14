@@ -26,6 +26,7 @@ using QuantConnect.DataSource;
 using QuantConnect.Lean.Engine.DataFeeds;
 using QuantConnect.Logging;
 using QuantConnect.Orders;
+using QuantConnect.Securities;
 using QuantConnect.Util;
 
 namespace QuantConnect.DataProcessing
@@ -40,23 +41,18 @@ namespace QuantConnect.DataProcessing
         private readonly string _destinationFolder;
         private readonly string _universeFolder;
 
-        // The dataset starts on Jul 26th 2020
-        // We will timestamp the data with the report date in this case
-        private readonly long _startOfDataSetDateTicks = new DateTime(2020, 07, 26).Ticks;
-
-        // QuiverQuant started to record the "Quiver_Upload_Time" on Aug 28th 2023
-        // All data prior to that date has this value.
-        // We will timestamp the data with the report date in this case
-        private readonly long _startOfUploadDateTicks = new DateTime(2023, 08, 28).Ticks;
+        private readonly string _processedFolder;
 
         /// <summary>
         /// Creates a new instance of <see cref="QuiverCongress"/>
         /// </summary>
         /// <param name="destinationFolder">The folder where the data will be saved</param>
+        /// <param name="processedDataDirectory">The folder with the data already delivered</param>
         /// <param name="apiKey">The QuiverQuant API key</param>
-        public QuiverCongressDataDownloader(string destinationFolder, string apiKey = null)
+        public QuiverCongressDataDownloader(string destinationFolder, string processedDataDirectory, string apiKey = null)
             : base(100, TimeSpan.FromSeconds(60), apiKey)
         {
+            _processedFolder = Path.Combine(processedDataDirectory, VendorName, VendorDataName);
             _destinationFolder = Directory.CreateDirectory(Path.Combine(destinationFolder, VendorName, VendorDataName)).FullName;
             _universeFolder = Directory.CreateDirectory(Path.Combine(_destinationFolder, "universe")).FullName;
         }
@@ -67,74 +63,62 @@ namespace QuantConnect.DataProcessing
         /// <returns>True if process all downloads successfully</returns>
         public bool Run()
         {
+            Log.Trace($"QuiverCongressDataDownloader.Run(): Start downloading/processing QuiverQuant Congress data");
+            var rawCongressData = HttpRequester($"bulk/congresstrading?version=v2").SynchronouslyAwaitTaskResult();
+            if (string.IsNullOrWhiteSpace(rawCongressData))
+            {
+                Log.Trace($@"QuiverCongressDataDownloader.Run(): Received no data - {rawCongressData}");
+                return false;
+            }
+            Log.Trace($@"QuiverCongressDataDownloader.Run(): Received data");
+            return Process(rawCongressData, DateTime.UtcNow.Date);
+        }
+
+        /// <summary>
+        /// Writes the trades of Quiver's bulk congress trading response that are not delivered yet
+        /// </summary>
+        /// <param name="rawCongressData">The response of bulk/congresstrading</param>
+        /// <param name="today">The UTC date of the run</param>
+        /// <returns>True if the files were written</returns>
+        public bool Process(string rawCongressData, DateTime today)
+        {
             var coverage = 0;
             var startDate = DateTime.MinValue;
-            var today = DateTime.UtcNow.Date;
             var stopwatch = Stopwatch.StartNew();
-            Log.Trace($"QuiverCongressDataDownloader.Run(): Start downloading/processing QuiverQuant Congress data");
 
             try
             {
-                var rawCongressData = HttpRequester($"bulk/congresstrading?version=v2").SynchronouslyAwaitTaskResult();
-                if (string.IsNullOrWhiteSpace(rawCongressData))
-                {
-                    Log.Trace($@"QuiverCongressDataDownloader.Run(): Received no data - {rawCongressData}");
-                    return false;
-                }
-                Log.Trace($@"QuiverCongressDataDownloader.Run(): Received data");
-
-                var congressTradesByDate = JsonConvert
+                var trades = JsonConvert
                     .DeserializeObject<List<RawQuiverCongressDataPoint>>(rawCongressData, _jsonSerializerSettings)!
                     .Where(x =>
-                    {
                         // We don't have enough information to disambiguate whether this transaction,
                         // known as an "Exchange", is the acquisition or dumping of an asset.
-                        if (x.Transaction == OrderDirection.Hold)
-                        {
-                            return false;
-                        }
-
+                        x.Transaction != OrderDirection.Hold &&
                         // Stock are represented by null/empty TickerType or "Stock" or "ST" values
-                        if (!string.IsNullOrWhiteSpace(x.TickerType) && x.TickerType is not ("Stock" or "ST"))
-                        {
-                            return false;
-                        }
+                        (string.IsNullOrWhiteSpace(x.TickerType) || x.TickerType is "Stock" or "ST") &&
+                        x.ReportDate != null && x.ReportDate <= today);
 
-                        // Also, ReportDate might be null, but we use it for setting the EndTime
-                        // of the QuiverCongress type. So if it doesn't exist, we don't know
-                        // when the data was made available to us.
-                        if (x.ReportDate == null || x.ReportDate > today)
-                        {
-                            return false;
-                        }
+                var delivered = ReadDeliveredRows();
+                var lastDate = LastDeliveredDate();
 
-                        if (x.ReportDate.Value.Ticks <= _startOfDataSetDateTicks)
-                        {
-                            x.LastModified = x.UploadDate = x.ReportDate.Value;
-                        }
+                // Quiver rewrites its history in bulk (every House trade was re-modified on 2023-11-16 and again on
+                // 2025-05-20, upload times reset with it), so the first build dates a trade the NYSE trading day after
+                // its filing. After that a run adds the trades uploaded since the last delivered day and dates them
+                // with itself, the day live first gets them, so a delivered row never moves and none lands in a past file.
+                var dated = lastDate == null
+                    ? trades.Select(x =>
+                    {
+                        // RecordDate is read as the upload date: the reset upload times would date a 2016 trade 2025
+                        x.UploadDate = ExchangeHours.GetNextTradingDay(x.ReportDate.Value.Date);
+                        return (Date: x.UploadDate.Value, Trade: x);
+                    }).Where(x => x.Date < today)
+                    // On or after: trades Quiver uploads on the last delivered day after that run are not delivered yet
+                    : trades.Where(x => x.UploadDate >= lastDate).Select(x => (Date: today, Trade: x));
 
-                        if (x.LastModified == null || x.LastModified.Value.Ticks <= _startOfUploadDateTicks)
-                        {
-                            x.LastModified = x.UploadDate;
-                        }
-
-                        // It's a data bug when the report date is greater than the last modified date
-                        if (x.LastModified == null || x.ReportDate > x.LastModified)
-                        {
-                            x.LastModified = x.ReportDate;
-                        }
-
-                        // The upload date can be greater than report date. It means the report date was incorrect and an update has fixed it
-                        // so we are only fixing the possible null case
-                        if (x.UploadDate == null)
-                        {
-                            x.ReportDate = x.LastModified;
-                        }
-
-                        return x.LastModified != null && x.LastModified < today;
-                    })
-                    .OrderBy(x => x.LastModified.Value)
-                    .GroupBy(x => x.LastModified.Value)
+                var congressTradesByDate = dated
+                    .Where(x => !delivered.TryGetValue(Normalize(x.Trade.Ticker), out var rows) || !rows.ContainsKey(Identity(x.Trade.ToString())))
+                    .GroupBy(x => x.Date, x => x.Trade)
+                    .OrderBy(x => x.Key)
                     .ToDictionary(kvp => kvp.Key, kvp =>
                     {
                         // A Congressperson can make the same trade more than once per day
@@ -149,7 +133,8 @@ namespace QuantConnect.DataProcessing
                         }
                         return values;
                     });
-                
+                Log.Trace($"QuiverCongressDataDownloader.Run(): {(lastDate == null ? "First build" : $"Adding trades uploaded on or after {lastDate:yyyyMMdd}")}: {congressTradesByDate.Sum(x => x.Value.Count)} trades");
+
                 var mapFileProvider = new LocalZipMapFileProvider();
                 mapFileProvider.Initialize(new DefaultDataProvider());
 
@@ -163,17 +148,11 @@ namespace QuantConnect.DataProcessing
 
                     foreach (var congressTrade in kvp.Value)
                     {
-                        var ticker = congressTrade.Ticker.Trim().ToUpperInvariant()
-                                .Replace("- DEFUNCT", string.Empty)
-                                .Replace("-DEFUNCT", string.Empty)
-                                .Replace(" ", string.Empty)
-                                .Replace("|", string.Empty)
-                                .Replace("/", ".")
-                                .Replace("-", ".");
-                        
+                        var ticker = Normalize(congressTrade.Ticker);
+
                         if (!congressTradesByTicker.TryGetValue(ticker, out var _))
                         {
-                            congressTradesByTicker.Add(ticker, new List<string>());
+                            congressTradesByTicker.Add(ticker, delivered.TryGetValue(ticker, out var rows) ? [.. rows.Values] : []);
                         }
 
                         var curRow = congressTrade.ToString();
@@ -193,6 +172,12 @@ namespace QuantConnect.DataProcessing
 
                     if (universeCsvContents.Any())
                     {
+                        // A second run on a day adds to the file the first one delivered
+                        var deliveredUniverse = Path.Combine(_processedFolder, "universe", $"{processDate:yyyyMMdd}.csv");
+                        if (File.Exists(deliveredUniverse))
+                        {
+                            universeCsvContents.InsertRange(0, File.ReadAllLines(deliveredUniverse).Where(x => !string.IsNullOrWhiteSpace(x)));
+                        }
                         SaveContentToFile(_universeFolder, $"{processDate:yyyyMMdd}", universeCsvContents);
                     }
                 }
@@ -206,7 +191,7 @@ namespace QuantConnect.DataProcessing
                     Log.Trace($"QuiverCongressDataDownloader.Run(): Invalid Tickers: {Environment.NewLine}{string.Join(", ", invalidTickers.OrderBy(x => x))}");
                 }
 
-                startDate = congressTradesByDate.FirstOrDefault().Key;
+                startDate = congressTradesByDate.Keys.FirstOrDefault();
                 coverage = congressTradesByTicker.Count;
                 congressTradesByTicker.DoForEach(kvp => SaveContentToFile(_destinationFolder, kvp.Key, kvp.Value));
             }
@@ -219,6 +204,61 @@ namespace QuantConnect.DataProcessing
             Log.Trace($"QuiverCongressDataDownloader.Run(): Coverage: {coverage} securities. Start Date: {startDate:yyyyMMdd}");
             Log.Trace($"QuiverCongressDataDownloader.Run(): Finished in {stopwatch.Elapsed.ToStringInvariant(null)}");
             return true;
+        }
+
+        private static string Normalize(string ticker) => ticker.Trim().ToUpperInvariant()
+            .Replace("- DEFUNCT", string.Empty)
+            .Replace("-DEFUNCT", string.Empty)
+            .Replace(" ", string.Empty)
+            .Replace("|", string.Empty)
+            .Replace("/", ".")
+            .Replace("-", ".");
+
+        /// <summary>
+        /// A trade's row without its upload date, which Quiver resets when it re-uploads a trade
+        /// </summary>
+        private static string Identity(string row) => row[(row.IndexOf(',') + 1)..];
+
+        private static readonly Lazy<SecurityExchangeHours> _exchangeHours =
+            new(() => MarketHoursDatabase.FromDataFolder().GetExchangeHours(Market.USA, null, SecurityType.Equity));
+
+        private static SecurityExchangeHours ExchangeHours => _exchangeHours.Value;
+
+        /// <summary>
+        /// The delivered rows of every ticker file, keyed by the trade's identity
+        /// </summary>
+        private Dictionary<string, Dictionary<string, string>> ReadDeliveredRows()
+        {
+            var delivered = new Dictionary<string, Dictionary<string, string>>();
+            if (!Directory.Exists(_processedFolder))
+            {
+                return delivered;
+            }
+            foreach (var file in Directory.EnumerateFiles(_processedFolder, "*.csv"))
+            {
+                var rows = new Dictionary<string, string>();
+                foreach (var line in File.ReadAllLines(file).Where(x => !string.IsNullOrWhiteSpace(x)))
+                {
+                    // The ticker file row is the date it was delivered on, then the trade's row
+                    rows.TryAdd(Identity(line[(line.IndexOf(',') + 1)..]), line);
+                }
+                delivered[Path.GetFileNameWithoutExtension(file).ToUpperInvariant()] = rows;
+            }
+            return delivered;
+        }
+
+        private DateTime? LastDeliveredDate()
+        {
+            var universe = Path.Combine(_processedFolder, "universe");
+            if (!Directory.Exists(universe))
+            {
+                return null;
+            }
+            var dates = Directory.EnumerateFiles(universe, "*.csv")
+                .Select(x => DateTime.TryParseExact(Path.GetFileNameWithoutExtension(x), "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var date) ? date : (DateTime?)null)
+                .Where(x => x != null)
+                .ToList();
+            return dates.Count == 0 ? null : dates.Max();
         }
 
         /// <summary>
