@@ -268,18 +268,9 @@ namespace QuantConnect.DataProcessing
         }
 
         /// <summary>
-        /// A row without the day it became available. Earlier versions left out the advice day when it was the
-        /// upload day, the first column then.
+        /// A row without the day it became available
         /// </summary>
-        private static string Identity(string line)
-        {
-            var columns = line.Split(',');
-            if (columns[1].Length == 0)
-            {
-                columns[1] = columns[0];
-            }
-            return string.Join(",", columns.Skip(1));
-        }
+        private static string Identity(string line) => line[(line.IndexOf(',') + 1)..];
 
         private class RawCNBC: QuiverCNBC
         {

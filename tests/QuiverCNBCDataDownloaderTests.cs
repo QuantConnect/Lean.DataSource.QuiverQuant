@@ -36,8 +36,7 @@ namespace QuantConnect.DataLibrary.Tests
     public class QuiverCNBCDataDownloaderTests
     {
         private const string Sid = "AAPL R735QTJ8XC9X";
-        // An earlier version's row: the advice day left out because it was the upload day
-        private const string DeliveredRow = "20261209,,0,Jim Cramer,catalyst";
+        private const string DeliveredRow = "20261210,20261209,0,Jim Cramer,catalyst";
 
         private string _root;
         private string _processed;
