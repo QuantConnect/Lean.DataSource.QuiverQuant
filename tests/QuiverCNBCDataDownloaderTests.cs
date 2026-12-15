@@ -97,8 +97,10 @@ namespace QuantConnect.DataLibrary.Tests
             // Live may have read the rows dated 20261209 already
             Run("20261209", "20261208", Advice("Steve Weiss", "bearish", "Sell"));
             CollectionAssert.IsEmpty(UniverseFiles());
+            Publish();
 
-            Run("20261210", "20261208", Advice("Steve Weiss", "bearish", "Sell"));
+            // The next run's response no longer has it: it comes from the pending file
+            Run("20261210", "20261209", Advice("Jim Cramer", "catalyst", "Hold", "MSFT"));
             CollectionAssert.AreEqual(new[] { $"{Sid},AAPL,20261208,1,Steve Weiss,bearish" }, Read(Path.Combine("universe", "20261210.csv")));
         }
 
@@ -115,10 +117,88 @@ namespace QuantConnect.DataLibrary.Tests
             CollectionAssert.AreEqual(new[] { "20261209,20261207,0,Jim Cramer,catalyst" }, Read("aapl.csv"));
         }
 
+        [TestCase(true)]
+        [TestCase(false)]
+        public void RetryAfterAPartialPublicationCompletesItOnce(bool tickerFilePublished)
+        {
+            Run("20261209", "20261207", Advice("Jim Cramer", "catalyst"));
+            var published = tickerFilePublished ? "aapl.csv" : Path.Combine("universe", "20261209.csv");
+            Deliver(published, Read(published));
+            Directory.Delete(_output, true);
+
+            foreach (var day in new[] { "20261209", "20261210", "20261211" })
+            {
+                Run(day, "20261207", Advice("Jim Cramer", "catalyst"));
+                Publish();
+            }
+
+            var folder = Path.Combine(_root, "data", "alternative", "quiver", "cnbc");
+            var universe = Directory.GetFiles(Path.Combine(_processed, "universe")).SelectMany(File.ReadAllLines).ToList();
+            CollectionAssert.AreEqual(new[] { $"{Sid},AAPL,20261207,0,Jim Cramer,catalyst" }, universe);
+            Assert.AreEqual(1, File.ReadAllLines(Path.Combine(_processed, "aapl.csv")).Length);
+        }
+
+        [Test]
+        public void ReplayGivesARunOnlyTheAdviceUploadedBeforeIt()
+        {
+            using (var downloader = new QuiverCNBCDataDownloader(Path.Combine(_root, "output"), Path.Combine(_root, "processed"), "token"))
+            {
+                // Run on 12-10, for availability on 12-11: the 12-09 advice was uploaded on 12-13
+                downloader.AddFetched($"[{Advice("Jim Cramer", "catalyst", uploaded: "2026-12-13T15:00:00.000")}," +
+                    $"{Advice("Steve Weiss", "bearish", "Sell", "MSFT", "2026-12-10T01:00:00.000")}]", Parse("20261209"), Parse("20261211"));
+                Assert.IsTrue(downloader.Flush(Parse("20261211")));
+            }
+            Assert.IsFalse(File.Exists(Path.Combine(_output, "aapl.csv")));
+            Publish();
+
+            using (var downloader = new QuiverCNBCDataDownloader(Path.Combine(_root, "output"), Path.Combine(_root, "processed"), "token"))
+            {
+                downloader.AddFetched($"[{Advice("Jim Cramer", "catalyst", uploaded: "2026-12-13T15:00:00.000")}]", Parse("20261209"), Parse("20261215"));
+                Assert.IsTrue(downloader.Flush(Parse("20261215")));
+            }
+            CollectionAssert.AreEqual(new[] { "20261215,20261209,0,Jim Cramer,catalyst" }, Read("aapl.csv"));
+            CollectionAssert.AreEqual(new[] { $"{Sid},AAPL,20261209,0,Jim Cramer,catalyst" }, Read(Path.Combine("universe", "20261215.csv")));
+        }
+
+        [Test]
+        public void FailedProcessingDateFailsTheRun()
+        {
+            using var downloader = new FailingDownloader(Path.Combine(_root, "output"), Path.Combine(_root, "processed"), Parse("20261208"), Advice("Jim Cramer", "catalyst"));
+
+            Assert.IsFalse(downloader.RunWindow(Parse("20261208"), 0, Parse("20261209")));
+            Assert.AreEqual(1, Read("aapl.csv").Length);
+        }
+
+        [Test]
+        public void EmptyResponseForTheProcessingDateIsNoFailure()
+        {
+            using var downloader = new FailingDownloader(Path.Combine(_root, "output"), Path.Combine(_root, "processed"), DateTime.MinValue, Advice("Jim Cramer", "catalyst"));
+
+            Assert.IsTrue(downloader.RunWindow(Parse("20261208"), 0, Parse("20261209")));
+        }
+
+        /// <summary>
+        /// Answers the window from memory: the advice on 12-07, empty responses on the other days, a failed request on <paramref name="failing"/>
+        /// </summary>
+        private class FailingDownloader(string output, string processed, DateTime failing, string advice)
+            : QuiverCNBCDataDownloader(output, processed, "token")
+        {
+            public override bool Run(DateTime processDate)
+            {
+                if (processDate == failing)
+                {
+                    return false;
+                }
+                AddFetched(processDate == new DateTime(2026, 12, 7) ? $"[{advice}]" : "[]", processDate);
+                return true;
+            }
+        }
+
         [Test]
         public void RunWritesNothingWhenEveryRowIsDelivered()
         {
             Deliver("aapl.csv", DeliveredRow);
+            Deliver(Path.Combine("universe", "20261207.csv"), $"{Sid},AAPL,{DeliveredRow[9..]}");
 
             Run("20261209", "20261206", Advice("Jim Cramer", "catalyst"));
 
@@ -186,7 +266,7 @@ namespace QuantConnect.DataLibrary.Tests
             advice[new(2026, 12, 10)] = [.. advice[new(2026, 12, 10)], Advice("Mike Khouw", "options")];
             RunWindow("20261212", advice);
             Publish();
-            // Saturday's run, then Sunday's, which finds Monday's file delivered and leaves its advice to Monday's run
+            // Saturday's run, then Sunday's, which adds to Monday's file before live opens it
             RunWindow("20261213", advice);
             Publish();
             RunWindow("20261214", advice);
@@ -201,9 +281,9 @@ namespace QuantConnect.DataLibrary.Tests
 
             // Ticker rows keep their day; the universe selects Friday's and Saturday's at Monday's start, before the open
             var folder = Path.Combine(_root, "data", "alternative", "quiver", "cnbc");
-            CollectionAssert.AreEqual(new[] { "20261212", "20261213", "20261213", "20261215" }, File.ReadAllLines(Path.Combine(folder, "aapl.csv")).Select(x => x[..8]));
-            CollectionAssert.AreEqual(new[] { "20261214.csv", "20261215.csv" }, Directory.GetFiles(Path.Combine(folder, "universe")).Select(Path.GetFileName).OrderBy(x => x));
-            CollectionAssert.AreEqual(new[] { "20261214 00:00: Jim Cramer, Mike Khouw, Steve Weiss", "20261215 00:00: Josh Brown" }, received);
+            CollectionAssert.AreEqual(new[] { "20261212", "20261213", "20261213", "20261214" }, File.ReadAllLines(Path.Combine(folder, "aapl.csv")).Select(x => x[..8]));
+            CollectionAssert.AreEqual(new[] { "20261214.csv" }, Directory.GetFiles(Path.Combine(folder, "universe")).Select(Path.GetFileName).OrderBy(x => x));
+            CollectionAssert.AreEqual(new[] { "20261214 00:00: Jim Cramer, Josh Brown, Mike Khouw, Steve Weiss" }, received);
         }
 
         /// <summary>
@@ -217,7 +297,6 @@ namespace QuantConnect.DataLibrary.Tests
                 downloader.AddFetched($"[{string.Join(",", advice.GetValueOrDefault(fetched) ?? [])}]", fetched);
             }
             Assert.IsTrue(downloader.Flush(Parse(availableDate)));
-            Assert.IsTrue(downloader.ProcessUniverse(Parse(availableDate)));
         }
 
         private void Run(string availableDate, string adviceDate, params string[] advice)
@@ -225,7 +304,6 @@ namespace QuantConnect.DataLibrary.Tests
             using var downloader = new QuiverCNBCDataDownloader(Path.Combine(_root, "output"), Path.Combine(_root, "processed"), "token");
             downloader.AddFetched($"[{string.Join(",", advice)}]", Parse(adviceDate));
             Assert.IsTrue(downloader.Flush(Parse(availableDate)));
-            Assert.IsTrue(downloader.ProcessUniverse(Parse(availableDate)));
         }
 
         private static DateTime Parse(string date) => DateTime.ParseExact(date, "yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture);
@@ -258,8 +336,8 @@ namespace QuantConnect.DataLibrary.Tests
             return Directory.Exists(universe) ? Directory.GetFiles(universe).Select(Path.GetFileName).OrderBy(x => x).ToArray() : [];
         }
 
-        private static string Advice(string traders, string notes, string direction = "Buy") =>
-            $$"""{"Ticker": "AAPL", "Traders": "{{traders}}", "Notes": "{{notes}}", "Direction": "{{direction}}"}""";
+        private static string Advice(string traders, string notes, string direction = "Buy", string ticker = "AAPL", string uploaded = "2026-12-01T00:00:00.000") =>
+            $$"""{"Ticker": "{{ticker}}", "Traders": "{{traders}}", "Notes": "{{notes}}", "Direction": "{{direction}}", "Upload_Time": "{{uploaded}}"}""";
 
         /// <summary>
         /// A live reader of the universe, or of AAPL's ticker file

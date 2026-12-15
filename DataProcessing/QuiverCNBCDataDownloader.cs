@@ -20,10 +20,8 @@ using System.IO;
 using System.Linq;
 using System.Text.RegularExpressions;
 using Newtonsoft.Json;
-using QuantConnect.Data.Auxiliary;
 using QuantConnect.DataSource;
 using QuantConnect.DataSource.QuiverQuant;
-using QuantConnect.Lean.Engine.DataFeeds;
 using QuantConnect.Logging;
 using QuantConnect.Util;
 
@@ -36,13 +34,8 @@ namespace QuantConnect.DataProcessing
     {
         public const string VendorDataName = "cnbc";
 
-        private readonly string _destinationFolder;
-        private readonly string _universeFolder;
-        private readonly string _processedDataDirectory;
-        // The fetched rows of each ticker, without the column of the day they become available
-        private readonly Dictionary<string, HashSet<string>> _cnbcByTicker = [];
-        // The rows this run adds, by ticker, as written to the ticker files
-        private readonly Dictionary<string, List<string>> _added = [];
+        private readonly QuiverDeliveryQueue _queue;
+        private int _fetched;
 
         /// <summary>
         /// The fewest days a run fetches back from its processing date, whatever the configuration: a run that is
@@ -59,11 +52,30 @@ namespace QuantConnect.DataProcessing
         public QuiverCNBCDataDownloader(string destinationFolder, string processedDataDirectory, string apiKey = null)
             : base(100, TimeSpan.FromSeconds(60), apiKey)
         {
-            _destinationFolder = Path.Combine(destinationFolder, VendorName, VendorDataName);
-            _universeFolder = Path.Combine(_destinationFolder, "universe");
-            _processedDataDirectory = Path.Combine(processedDataDirectory, VendorName, VendorDataName);
+            _queue = new QuiverDeliveryQueue(Path.Combine(destinationFolder, VendorName, VendorDataName),
+                Path.Combine(processedDataDirectory, VendorName, VendorDataName));
+        }
 
-            Directory.CreateDirectory(_universeFolder);
+        /// <summary>
+        /// Fetches the window of a processing date and publishes the advice
+        /// </summary>
+        /// <param name="processingDate">The date the run is for</param>
+        /// <param name="lookbackDays">The configured days to fetch before it</param>
+        /// <param name="availableDate">The UTC day the new rows become available: the day after the run</param>
+        /// <returns>False when the processing date could not be fetched or a file could not be written</returns>
+        public bool RunWindow(DateTime processingDate, int lookbackDays, DateTime availableDate)
+        {
+            var fetched = true;
+            foreach (var date in FetchDates(processingDate, lookbackDays))
+            {
+                if (!Run(date))
+                {
+                    Log.Error($"QuiverCNBCDataDownloader.RunWindow(): Failed to download/process {VendorDataName} data for date: {date:yyyy-MM-dd}");
+                    // The earlier days of the window were fetched by earlier runs too
+                    fetched &= date != processingDate;
+                }
+            }
+            return Flush(availableDate) && fetched;
         }
 
         /// <summary>
@@ -71,7 +83,7 @@ namespace QuantConnect.DataProcessing
         /// </summary>
         /// <param name="processDate">The date of data to be fetched and processed</param>
         /// <returns>True if process all downloads successfully</returns>
-        public bool Run(DateTime processDate)
+        public virtual bool Run(DateTime processDate)
         {
             var stopwatch = Stopwatch.StartNew();
             Log.Trace($"QuiverCNBCDataDownloader.Run(): Start downloading/processing QuiverQuant CNBC data");
@@ -122,12 +134,18 @@ namespace QuantConnect.DataProcessing
         /// </summary>
         /// <param name="quiverCnbcData">The response</param>
         /// <param name="processDate">The date it was fetched for: the day of the advice</param>
-        public void AddFetched(string quiverCnbcData, DateTime processDate)
+        /// <param name="uploadedBefore">When the run is replayed for history, the time it ran: a response for a past
+        /// day lists advice uploaded after it, which the run could not have fetched</param>
+        public void AddFetched(string quiverCnbcData, DateTime processDate, DateTime? uploadedBefore = null)
         {
             var cnbcByDate = JsonConvert.DeserializeObject<List<RawCNBC>>(quiverCnbcData, _jsonSerializerSettings);
 
             foreach (var cnbc in cnbcByDate)
             {
+                if (cnbc.UploadTime >= uploadedBefore)
+                {
+                    continue;
+                }
                 var ticker = cnbc.Ticker;
                 if (ticker == null)
                 {
@@ -151,98 +169,29 @@ namespace QuantConnect.DataProcessing
                 var traders = SanitizeCsv(cnbc.Traders);
                 var curRow = $"{cnbc.Direction.ToCsv()},{traders},{note}";
                 // The row's first column is the day it becomes available, not the advice day, so the advice day is kept
-                var line = $"{processDate:yyyyMMdd},{curRow}";
-
-                if (!_cnbcByTicker.TryGetValue(ticker, out var lines))
-                {
-                    _cnbcByTicker[ticker] = lines = [];
-                }
-                lines.Add(line);
+                // and names the company the ticker meant then
+                _queue.Add(ticker, $"{processDate:yyyyMMdd},{curRow}", processDate);
+                _fetched++;
             }
         }
 
         /// <summary>
-        /// Appends the fetched rows that no ticker file holds yet, dated the day they become available.
+        /// Appends the fetched advice that no delivered ticker file holds yet, dated the day it becomes available, and
+        /// adds to the universe the advice of mapped tickers that no delivered universe file holds yet. Advice a run
+        /// cannot publish waits in the pending file for a later run.
         /// </summary>
         /// <param name="availableDate">The UTC day the rows become available: the day after the run, since live
         /// reads a day's universe file from its start and drops rows added to a file it read</param>
         /// <returns>True on success</returns>
         public bool Flush(DateTime availableDate)
         {
-            if (_cnbcByTicker.Count == 0)
+            var published = _queue.Publish(availableDate, UniverseDate(availableDate), false, QuiverDeliveryQueue.EquityResolver());
+            if (_fetched == 0)
             {
                 Log.Error($"QuiverCNBCDataDownloader.Flush(): No data accumulated; treating run as a failure (likely unable to reach QuiverQuant).");
                 return false;
             }
-            // Only delivered rows count: a failed run's output is not published
-            var delivered = _cnbcByTicker.Keys.ToDictionary(x => x, x => ReadDelivered(Path.Combine(_processedDataDirectory, $"{x.ToLowerInvariant()}.csv")));
-            var universeDate = UniverseDate(availableDate);
-            if (delivered.Values.Any(lines => lines.Any(x => x.StartsWith($"{availableDate:yyyyMMdd},"))) ||
-                universeDate == availableDate && File.Exists(Path.Combine(_processedDataDirectory, "universe", $"{universeDate:yyyyMMdd}.csv")))
-            {
-                // Live reads a ticker's rows of a day, and a universe file, once: a later run in the window adds these
-                Log.Trace($"QuiverCNBCDataDownloader.Flush(): {availableDate:yyyyMMdd} is delivered, nothing to add");
-                return true;
-            }
-
-            try
-            {
-                foreach (var (ticker, rows) in _cnbcByTicker)
-                {
-                    SaveContentToFile(ticker, delivered[ticker], rows, availableDate);
-                }
-            }
-            catch (Exception e)
-            {
-                Log.Error(e);
-                return false;
-            }
-            return true;
-        }
-
-        /// <summary>
-        /// Writes the rows this run added to the universe file of the day they become available, or of Monday for a
-        /// weekend day. Files live has read are never rewritten: their rows reached live algorithms on their day.
-        /// </summary>
-        /// <param name="availableDate">The UTC day the rows become available, as given to <see cref="Flush"/></param>
-        /// <returns>True if the universe file was written or there was nothing to add</returns>
-        public bool ProcessUniverse(DateTime availableDate)
-        {
-            if (!_canCreateUniverseFiles)
-            {
-                Log.Trace($"QuiverCNBCDataDownloader.ProcessUniverse(): Map files not available, skipping universe generation");
-                return false;
-            }
-            if (_added.Count == 0)
-            {
-                Log.Trace("QuiverCNBCDataDownloader.ProcessUniverse(): No new rows");
-                return true;
-            }
-
-            try
-            {
-                var mapFileProvider = new LocalZipMapFileProvider();
-                mapFileProvider.Initialize(new DefaultDataProvider());
-
-                var name = $"{UniverseDate(availableDate):yyyyMMdd}.csv";
-                // A Friday or Saturday run adds to the Monday file an earlier run delivered; live has not read it yet
-                var lines = ReadDelivered(Path.Combine(_processedDataDirectory, "universe", name));
-                foreach (var (ticker, rows) in _added)
-                {
-                    var sid = SecurityIdentifier.GenerateEquity(ticker, Market.USA, true, mapFileProvider, availableDate);
-                    foreach (var row in rows)
-                    {
-                        lines.Add($"{sid},{ticker},{row[(row.IndexOf(',') + 1)..]}");
-                    }
-                }
-                File.WriteAllLines(Path.Combine(_universeFolder, name), lines.OrderBy(x => x));
-            }
-            catch (Exception e)
-            {
-                Log.Error(e);
-                return false;
-            }
-            return true;
+            return published;
         }
 
         private static string SanitizeCsv(string value)
@@ -255,30 +204,6 @@ namespace QuantConnect.DataProcessing
         }
 
         /// <summary>
-        /// Appends to a ticker's delivered file the fetched rows it does not hold yet; the rows it holds keep their day.
-        /// </summary>
-        /// <param name="ticker">The ticker</param>
-        /// <param name="lines">The ticker's delivered rows</param>
-        /// <param name="contents">Fetched rows, without the day they become available</param>
-        /// <param name="availableDate">The day the new rows become available</param>
-        private void SaveContentToFile(string ticker, List<string> lines, IEnumerable<string> contents, DateTime availableDate)
-        {
-            var held = lines.Select(Identity).ToHashSet();
-
-            var added = contents
-                .Select(x => $"{availableDate:yyyyMMdd},{x}")
-                .Where(x => !held.Contains(Identity(x)))
-                .ToList();
-            if (added.Count == 0)
-            {
-                return;
-            }
-            _added[ticker] = added;
-
-            File.WriteAllLines(Path.Combine(_destinationFolder, $"{ticker.ToLowerInvariant()}.csv"), lines.Concat(added));
-        }
-
-        /// <summary>
         /// The universe file of the rows available on a day. A universe read on Saturday or Sunday is replaced by
         /// Monday's before the open, so a weekend day's rows go to Monday's file.
         /// </summary>
@@ -288,14 +213,6 @@ namespace QuantConnect.DataProcessing
             DayOfWeek.Sunday => availableDate.AddDays(1),
             _ => availableDate
         };
-
-        private static List<string> ReadDelivered(string path) =>
-            File.Exists(path) ? [.. File.ReadAllLines(path).Where(x => !string.IsNullOrWhiteSpace(x))] : [];
-
-        /// <summary>
-        /// A row without the day it became available
-        /// </summary>
-        private static string Identity(string line) => line[(line.IndexOf(',') + 1)..];
 
         private class RawCNBC: QuiverCNBC
         {
@@ -311,6 +228,12 @@ namespace QuantConnect.DataProcessing
             /// </summary>
             [JsonProperty(PropertyName = "Ticker")]
             public string Ticker { get; set; }
+
+            /// <summary>
+            /// When Quiver published the advice
+            /// </summary>
+            [JsonProperty(PropertyName = "Upload_Time")]
+            public DateTime? UploadTime { get; set; }
         }
 
     }
