@@ -211,23 +211,110 @@ namespace QuantConnect.DataLibrary.Tests
         }
 
         [Test]
-        public void UnmappedDateLeavesOutOnlyItsRow()
+        public void TradeUnmappedOnItsDateGetsItsTickerFileAndNoUniverse()
         {
             string[] trades =
             [
-                Trade("2005-03-01", "2025-05-20", "2025-05-20", "Jane Doe", "KAL"),
-                Trade("2020-03-02", "2025-05-20", "2025-05-20", "John Roe", "KAL")
+                Trade("2005-03-01", "2025-05-20", "2025-05-20", "Jane Doe", "KAL", "2005-02-28"),
+                Trade("2020-03-02", "2025-05-20", "2025-05-20", "John Roe", "KAL", "2020-02-28")
             ];
             Process("20261211", trades);
 
-            CollectionAssert.AreEqual(new[] { Line("20050302", "20050302", "20050301", "Jane Doe") }, Read(_output, "kal.csv"));
+            CollectionAssert.AreEqual(new[]
+            {
+                Line("20050302", "20050302", "20050301", "Jane Doe", "20050228"),
+                Line("20200303", "20200303", "20200302", "John Roe", "20200228")
+            }, Read(_output, "kal.csv"));
+            CollectionAssert.AreEqual(new[] { "20050302.csv" }, UniverseFiles(_output));
             Directory.CreateDirectory(_processed);
             Publish();
 
-            // A daily run with the same response finds the mappable row delivered and still cannot map the other
+            // A daily run with the same response finds both rows delivered and still cannot map the second
             Process("20261212", trades);
             Assert.IsFalse(File.Exists(Path.Combine(_output, "kal.csv")));
             CollectionAssert.IsEmpty(UniverseFiles(_output));
+            StringAssert.Contains("John Roe", Read(_output, QuiverDeliveryQueue.PendingFileName).Single());
+        }
+
+        [Test]
+        public void TradeIsMappedOnItsTradeDateAndDeliveredToItsCompanysTicker()
+        {
+            // CEIX is renamed CNR on 12-16; OLDCO traded as REUS until 12-08 and another company lists as REUS on 12-09
+            AddMapFile("cnr", "19980102,ceix", "20261215,ceix", "20501231,cnr");
+            AddMapFile("oldco", "19980102,oldco", "20261130,oldco", "20261208,reus");
+            AddMapFile("reus", "20261209,reus", "20501231,reus");
+            Deliver("aapl.csv", Line("20261207", "20261207", "20261206", "Jane Doe"));
+            Deliver(Path.Combine("universe", "20261207.csv"), $"{Sid},AAPL,{Row("20261207", "20261206", "Jane Doe")}");
+            string[] trades =
+            [
+                Trade("2026-12-14", "2026-12-15", "2026-12-15", "John Roe", "CEIX", "2026-12-10"),
+                Trade("2026-12-14", "2026-12-15", "2026-12-15", "Ann Poe", "REUS", "2026-12-07"),
+                Trade("2026-12-14", "2026-12-15", "2026-12-15", "Bob Lee", "REUS", "2026-12-10")
+            ];
+
+            Process("20261216", trades);
+
+            var universe = Read(_output, Path.Combine("universe", "20261216.csv"));
+            StringAssert.IsMatch("^CEIX [^,]+,CNR,", universe.Single(x => x.Contains("John Roe")));
+            StringAssert.StartsWith("OLDCO ", universe.Single(x => x.Contains("Ann Poe")));
+            StringAssert.StartsWith("REUS ", universe.Single(x => x.Contains("Bob Lee")));
+            // A subscription reads its ticker of the day; OLDCO is delisted, and REUS is another company's by then
+            StringAssert.Contains("John Roe", Read(_output, "cnr.csv").Single());
+            StringAssert.Contains("Bob Lee", Read(_output, "reus.csv").Single());
+            Assert.IsFalse(File.Exists(Path.Combine(_output, "ceix.csv")));
+            Publish();
+
+            Process("20261217", trades);
+            CollectionAssert.IsEmpty(Directory.GetFiles(_output, "*.csv", SearchOption.AllDirectories).Where(x => !x.EndsWith(QuiverDeliveryQueue.PendingFileName)));
+            CollectionAssert.IsEmpty(Read(_output, QuiverDeliveryQueue.PendingFileName));
+        }
+
+        [TestCase(true)]
+        [TestCase(false)]
+        public void PartialPublicationIsCompletedOnce(bool tickerFilePublished)
+        {
+            Deliver("aapl.csv", Line("20261207", "20261207", "20261206", "Jane Doe"));
+            Deliver(Path.Combine("universe", "20261207.csv"), $"{Sid},AAPL,{Row("20261207", "20261206", "Jane Doe")}");
+            string[] trades = [Trade("2026-12-07", "2026-12-08", "2026-12-08", "John Roe")];
+            Process("20261209", trades);
+
+            // Only one output is published: the pending file is lost
+            var published = tickerFilePublished ? "aapl.csv" : Path.Combine("universe", "20261209.csv");
+            Deliver(published, Read(_output, published));
+            Directory.Delete(_output, true);
+            foreach (var day in new[] { "20261209", "20261210", "20261211" })
+            {
+                Process(day, trades);
+                Publish();
+            }
+
+            Assert.AreEqual(1, Read(_processed, "aapl.csv").Count(x => x.Contains("John Roe")));
+            Assert.AreEqual(1, Directory.GetFiles(Path.Combine(_processed, "universe")).SelectMany(File.ReadAllLines).Count(x => x.Contains("John Roe")));
+        }
+
+        [Test]
+        public void TradeWrittenWithoutMapFilesReachesTheUniverseWhenTheyReturn()
+        {
+            Deliver("aapl.csv", Line("20261207", "20261207", "20261206", "Jane Doe"));
+            Deliver(Path.Combine("universe", "20261207.csv"), $"{Sid},AAPL,{Row("20261207", "20261206", "Jane Doe")}");
+            string[] trades = [Trade("2026-12-07", "2026-12-08", "2026-12-08", "John Roe")];
+            var mapFiles = Path.Combine(_root, "data", "equity", "usa", "map_files");
+            Directory.Move(mapFiles, mapFiles + "-away");
+            Process("20261209", trades);
+            CollectionAssert.IsEmpty(UniverseFiles(_output));
+            Publish();
+
+            Directory.Move(mapFiles + "-away", mapFiles);
+            Process("20261210", trades);
+            Assert.IsFalse(File.Exists(Path.Combine(_output, "aapl.csv")));
+            StringAssert.Contains("John Roe", Read(_output, Path.Combine("universe", "20261210.csv")).Single());
+        }
+
+        private void AddMapFile(string ticker, params string[] rows)
+        {
+            using var zip = ZipFile.Open(Path.Combine(_root, "data", "equity", "usa", "map_files", "map_files_20261128.zip"), ZipArchiveMode.Update);
+            using var writer = new StreamWriter(zip.CreateEntry($"{ticker}.csv").Open());
+            writer.Write(string.Concat(rows.Select(x => $"{x},Q\n")));
         }
 
         [Test]
@@ -412,17 +499,18 @@ namespace QuantConnect.DataLibrary.Tests
                 : [];
         }
 
-        private static string Trade(string filed, string uploaded, string modified, string name, string ticker = "AAPL") => $$"""
-            {"Ticker": "{{ticker}}", "TickerType": "ST", "Traded": "2026-10-30", "Transaction": "Purchase",
+        private static string Trade(string filed, string uploaded, string modified, string name, string ticker = "AAPL", string traded = "2026-10-30") => $$"""
+            {"Ticker": "{{ticker}}", "TickerType": "ST", "Traded": "{{traded}}", "Transaction": "Purchase",
              "Trade_Size_USD": "$1,001 - $15,000", "Name": "{{name}}", "Filed": "{{filed}}", "Party": "Democratic",
              "District": "5.0", "Chamber": "House", "Quiver_Upload_Time": "{{uploaded}}", "State": "Texas",
              "last_modified": "{{modified}}"}
             """;
 
-        private static string Row(string recorded, string filed, string name) =>
-            $"{recorded},{filed},20261030,{name},Buy,1001,15000,Representatives,Democratic,5.0,Texas";
+        private static string Row(string recorded, string filed, string name, string traded = "20261030") =>
+            $"{recorded},{filed},{traded},{name},Buy,1001,15000,Representatives,Democratic,5.0,Texas";
 
-        private static string Line(string date, string recorded, string filed, string name) => $"{date},{Row(recorded, filed, name)}";
+        private static string Line(string date, string recorded, string filed, string name, string traded = "20261030") =>
+            $"{date},{Row(recorded, filed, name, traded)}";
 
         // CI checks Lean out next to this repository
         private static string FindLeanMarketHours()

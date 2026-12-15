@@ -21,9 +21,7 @@ using System.IO;
 using System.Linq;
 using System.Text;
 using Newtonsoft.Json;
-using QuantConnect.Data.Auxiliary;
 using QuantConnect.DataSource;
-using QuantConnect.Lean.Engine.DataFeeds;
 using QuantConnect.Logging;
 using QuantConnect.Orders;
 using QuantConnect.Securities;
@@ -42,6 +40,7 @@ namespace QuantConnect.DataProcessing
         private readonly string _universeFolder;
 
         private readonly string _processedFolder;
+        private readonly QuiverDeliveryQueue _queue;
 
         private const int LookbackDays = 7;
 
@@ -61,6 +60,7 @@ namespace QuantConnect.DataProcessing
             _processedFolder = Path.Combine(processedDataDirectory, VendorName, VendorDataName);
             _destinationFolder = Directory.CreateDirectory(Path.Combine(destinationFolder, VendorName, VendorDataName)).FullName;
             _universeFolder = Directory.CreateDirectory(Path.Combine(_destinationFolder, "universe")).FullName;
+            _queue = new QuiverDeliveryQueue(_destinationFolder, _processedFolder, Identity);
         }
 
         /// <summary>
@@ -88,10 +88,6 @@ namespace QuantConnect.DataProcessing
         /// <returns>True if the files were written</returns>
         public bool Process(string rawCongressData, DateTime today)
         {
-            var coverage = 0;
-            var startDate = DateTime.MinValue;
-            var stopwatch = Stopwatch.StartNew();
-
             try
             {
                 var trades = JsonConvert
@@ -102,115 +98,114 @@ namespace QuantConnect.DataProcessing
                         x.Transaction != OrderDirection.Hold &&
                         // Stock are represented by null/empty TickerType or "Stock" or "ST" values
                         (string.IsNullOrWhiteSpace(x.TickerType) || x.TickerType is "Stock" or "ST") &&
-                        x.ReportDate != null && x.ReportDate <= today);
-
-                var delivered = ReadDeliveredRows();
-                var lastDate = LastDeliveredDate();
-
-                // The first build dates a trade when it was both public and in Quiver: the later of the NYSE trading
-                // day after its filing and its upload. A trade uploaded on a bulk day is dated by its filing alone. After
-                // that a run adds the trades it finds undelivered and dates them with its own day. A delivered row never
-                // moves and none lands in a past file.
-                if (lastDate != null && (delivered.Values.Any(rows => rows.Values.Any(x => x.StartsWith($"{today:yyyyMMdd},"))) ||
-                    UniverseDate(today) == today && File.Exists(Path.Combine(_processedFolder, "universe", $"{today:yyyyMMdd}.csv"))))
+                        x.ReportDate != null && x.ReportDate <= today)
+                    .ToList();
+                var map = QuiverEquityMap.Load();
+                if (LastDeliveredDate() is not { } lastDate)
                 {
-                    // Live drops rows added to a file it read: the next day's run adds them with its own day
-                    Log.Trace($"QuiverCongressDataDownloader.Run(): {today:yyyyMMdd} is delivered, nothing to add");
-                    return true;
-                }
-                var dated = lastDate == null
-                    ? trades.Select(x =>
-                    {
-                        // RecordDate is read as the upload date
-                        var filedDay = ExchangeHours.GetNextTradingDay(x.ReportDate.Value.Date);
-                        x.UploadDate = x.UploadDate is { } uploaded && !BulkUploadDays.Contains(uploaded.Date) && uploaded.Date > filedDay
-                            ? uploaded.Date
-                            : filedDay;
-                        return (Date: x.UploadDate.Value, Trade: x);
-                    }).Where(x => x.Date < today)
-                    // A week back from the last delivered day, so trades uploaded after a run or during a failed one are
-                    // added; delivered ones are skipped below
-                    : trades.Where(x => x.UploadDate >= lastDate.Value.AddDays(-LookbackDays)).Select(x => (Date: today, Trade: x));
-
-                var congressTradesByDate = dated
-                    .Where(x => !delivered.TryGetValue(Normalize(x.Trade.Ticker), out var rows) || !rows.ContainsKey(Identity(x.Trade.ToString())))
-                    // Quiver can list a trade under several upload dates or formats: a ticker file holds it once, on its
-                    // earliest date, since a later run keeps one delivered row per trade
-                    .GroupBy(x => (Normalize(x.Trade.Ticker), Identity(x.Trade.ToString())))
-                    .Select(x => x.MinBy(y => y.Date))
-                    .GroupBy(x => x.Date, x => x.Trade)
-                    .OrderBy(x => x.Key)
-                    .ToDictionary(x => x.Key, x => x.ToList());
-                Log.Trace($"QuiverCongressDataDownloader.Run(): {(lastDate == null ? "First build" : $"Adding trades uploaded since {lastDate.Value.AddDays(-LookbackDays):yyyyMMdd} on {today:yyyyMMdd}")}: {congressTradesByDate.Sum(x => x.Value.Count)} trades");
-
-                var mapFileProvider = new LocalZipMapFileProvider();
-                mapFileProvider.Initialize(new DefaultDataProvider());
-
-                var invalidTickers = new HashSet<string>();
-                var congressTradesByTicker = new Dictionary<string, List<string>>();
-                var universeRowsByDate = new Dictionary<DateTime, List<string>>();
-
-                foreach (var kvp in congressTradesByDate)
-                {
-                    var processDate = kvp.Key;
-
-                    foreach (var congressTrade in kvp.Value)
-                    {
-                        var ticker = Normalize(congressTrade.Ticker);
-
-                        var curRow = congressTrade.ToString();
-                        SecurityIdentifier sid = null;
-                        if (_canCreateUniverseFiles)
-                        {
-                            sid = SecurityIdentifier.GenerateEquity(ticker, Market.USA, true, mapFileProvider, processDate);
-                            // Only the row is left out: the ticker's other rows stay delivered, so later runs skip them
-                            if (sid.Date.Year < 1998)
-                            {
-                                invalidTickers.Add($"{ticker} {processDate:yyyyMMdd}");
-                                continue;
-                            }
-                        }
-
-                        if (!congressTradesByTicker.TryGetValue(ticker, out var tickerRows))
-                        {
-                            congressTradesByTicker[ticker] = tickerRows = delivered.TryGetValue(ticker, out var rows) ? [.. rows.Values] : [];
-                        }
-                        tickerRows.Add($"{processDate:yyyyMMdd},{curRow}");
-
-                        if (sid != null)
-                        {
-                            var universeDate = UniverseDate(processDate);
-                            if (!universeRowsByDate.TryGetValue(universeDate, out var universeRows))
-                            {
-                                // A weekend run adds to the Sunday file an earlier run delivered; live has not read it yet
-                                var path = Path.Combine(_processedFolder, "universe", $"{universeDate:yyyyMMdd}.csv");
-                                universeRowsByDate[universeDate] = universeRows = File.Exists(path) ? [.. File.ReadAllLines(path).Where(x => !string.IsNullOrWhiteSpace(x))] : [];
-                            }
-                            universeRows.Add($"{sid},{ticker},{curRow}");
-                        }
-                    }
-                }
-                universeRowsByDate.DoForEach(kvp => SaveContentToFile(_universeFolder, $"{kvp.Key:yyyyMMdd}", kvp.Value));
-
-                if (invalidTickers.Any())
-                {
-                    Log.Trace($"QuiverCongressDataDownloader.Run(): Unmapped tickers on their dates: {Environment.NewLine}{string.Join(", ", invalidTickers.OrderBy(x => x))}");
+                    return FirstBuild(trades, today, map);
                 }
 
-                startDate = congressTradesByDate.Keys.FirstOrDefault();
-                coverage = congressTradesByTicker.Count;
-                congressTradesByTicker.DoForEach(kvp => SaveContentToFile(_destinationFolder, kvp.Key, kvp.Value));
+                // A week back from the last delivered day, so trades uploaded after a run or during a failed one are
+                // added; delivered ones are skipped
+                foreach (var trade in trades.Where(x => x.UploadDate >= lastDate.AddDays(-LookbackDays)))
+                {
+                    _queue.Add(Normalize(trade.Ticker), trade.ToString(), MapDate(trade));
+                }
+                var universeDate = UniverseDate(today);
+                // Live reads the file of its current day, so today's file, once delivered, takes no more rows
+                var universeRead = universeDate == today && File.Exists(Path.Combine(_processedFolder, "universe", $"{today:yyyyMMdd}.csv"));
+                return _queue.Publish(today, universeDate, universeRead, map);
             }
             catch (Exception e) when (e is not UnauthorizedAccessException)
             {
                 Log.Error(e);
                 return false;
             }
+        }
 
-            Log.Trace($"QuiverCongressDataDownloader.Run(): Coverage: {coverage} securities. Start Date: {startDate:yyyyMMdd}");
+        /// <summary>
+        /// Writes the history: a trade is dated when it was both public and in Quiver, the later of the NYSE trading day
+        /// after its filing and its upload. A trade uploaded on a bulk day is dated by its filing alone.
+        /// </summary>
+        private bool FirstBuild(List<RawQuiverCongressDataPoint> trades, DateTime today, QuiverEquityMap map)
+        {
+            var stopwatch = Stopwatch.StartNew();
+            var congressTradesByDate = trades
+                .Select(x =>
+                {
+                    // RecordDate is read as the upload date
+                    var filedDay = ExchangeHours.GetNextTradingDay(x.ReportDate.Value.Date);
+                    x.UploadDate = x.UploadDate is { } uploaded && !BulkUploadDays.Contains(uploaded.Date) && uploaded.Date > filedDay
+                        ? uploaded.Date
+                        : filedDay;
+                    return (Date: x.UploadDate.Value, Trade: x);
+                })
+                .Where(x => x.Date < today)
+                // Quiver can list a trade under several upload dates or formats: a ticker file holds it once, on its
+                // earliest date
+                .GroupBy(x => (Normalize(x.Trade.Ticker), Identity(x.Trade.ToString())))
+                .Select(x => x.MinBy(y => y.Date))
+                .GroupBy(x => x.Date, x => x.Trade)
+                .OrderBy(x => x.Key)
+                .ToDictionary(x => x.Key, x => x.ToList());
+            Log.Trace($"QuiverCongressDataDownloader.Run(): First build: {congressTradesByDate.Sum(x => x.Value.Count)} trades");
+
+            var invalidTickers = new HashSet<string>();
+            var congressTradesByTicker = new Dictionary<string, List<string>>();
+            var universeRowsByDate = new Dictionary<DateTime, List<string>>();
+            foreach (var (processDate, dayTrades) in congressTradesByDate)
+            {
+                foreach (var congressTrade in dayTrades)
+                {
+                    var ticker = Normalize(congressTrade.Ticker);
+                    var curRow = congressTrade.ToString();
+                    // The ticker names the company on the trade's own date, not on its publication
+                    var issuer = map.Available ? map.Find(ticker, MapDate(congressTrade)) : null;
+                    if (map.Available && issuer == null)
+                    {
+                        invalidTickers.Add($"{ticker} {MapDate(congressTrade):yyyyMMdd}");
+                    }
+
+                    // A subscription reads the file of its company's ticker on the row's day, which a rename changes
+                    if (map.FileTicker(issuer, ticker, processDate) is { } file)
+                    {
+                        if (!congressTradesByTicker.TryGetValue(file, out var tickerRows))
+                        {
+                            congressTradesByTicker[file] = tickerRows = [];
+                        }
+                        tickerRows.Add($"{processDate:yyyyMMdd},{curRow}");
+                    }
+
+                    if (issuer != null)
+                    {
+                        var universeDate = UniverseDate(processDate);
+                        if (!universeRowsByDate.TryGetValue(universeDate, out var universeRows))
+                        {
+                            universeRowsByDate[universeDate] = universeRows = [];
+                        }
+                        universeRows.Add($"{issuer.Sid},{issuer.Ticker(universeDate) ?? issuer.LastTicker},{curRow}");
+                    }
+                }
+            }
+            universeRowsByDate.DoForEach(kvp => SaveContentToFile(_universeFolder, $"{kvp.Key:yyyyMMdd}", kvp.Value));
+
+            if (invalidTickers.Count > 0)
+            {
+                Log.Trace($"QuiverCongressDataDownloader.Run(): Unmapped tickers on their trade dates, left out of the universe: {Environment.NewLine}{string.Join(", ", invalidTickers.OrderBy(x => x))}");
+            }
+
+            congressTradesByTicker.DoForEach(kvp => SaveContentToFile(_destinationFolder, kvp.Key, kvp.Value));
+            Log.Trace($"QuiverCongressDataDownloader.Run(): Coverage: {congressTradesByTicker.Count} securities. Start Date: {congressTradesByDate.Keys.FirstOrDefault():yyyyMMdd}");
             Log.Trace($"QuiverCongressDataDownloader.Run(): Finished in {stopwatch.Elapsed.ToStringInvariant(null)}");
             return true;
         }
+
+        /// <summary>
+        /// The date a trade's ticker named its company: the trade's, else its filing's
+        /// </summary>
+        private static DateTime MapDate(RawQuiverCongressDataPoint trade) =>
+            (trade.TransactionDate == default ? trade.ReportDate.Value : trade.TransactionDate).Date;
 
         private static string Normalize(string ticker) => ticker.Trim().ToUpperInvariant()
             .Replace("- DEFUNCT", string.Empty)
@@ -241,29 +236,6 @@ namespace QuantConnect.DataProcessing
             new(() => MarketHoursDatabase.FromDataFolder().GetExchangeHours(Market.USA, null, SecurityType.Equity));
 
         private static SecurityExchangeHours ExchangeHours => _exchangeHours.Value;
-
-        /// <summary>
-        /// The delivered rows of every ticker file, keyed by the trade's identity
-        /// </summary>
-        private Dictionary<string, Dictionary<string, string>> ReadDeliveredRows()
-        {
-            var delivered = new Dictionary<string, Dictionary<string, string>>();
-            if (!Directory.Exists(_processedFolder))
-            {
-                return delivered;
-            }
-            foreach (var file in Directory.EnumerateFiles(_processedFolder, "*.csv"))
-            {
-                var rows = new Dictionary<string, string>();
-                foreach (var line in File.ReadAllLines(file).Where(x => !string.IsNullOrWhiteSpace(x)))
-                {
-                    // The ticker file row is the date it was delivered on, then the trade's row
-                    rows.TryAdd(Identity(line[(line.IndexOf(',') + 1)..]), line);
-                }
-                delivered[Path.GetFileNameWithoutExtension(file).ToUpperInvariant()] = rows;
-            }
-            return delivered;
-        }
 
         private DateTime? LastDeliveredDate()
         {
