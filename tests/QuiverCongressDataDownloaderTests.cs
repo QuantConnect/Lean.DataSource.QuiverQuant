@@ -267,6 +267,14 @@ namespace QuantConnect.DataLibrary.Tests
             Process("20261217", trades);
             CollectionAssert.IsEmpty(Directory.GetFiles(_output, "*.csv", SearchOption.AllDirectories).Where(x => !x.EndsWith(QuiverDeliveryQueue.PendingFileName)));
             CollectionAssert.IsEmpty(Read(_output, QuiverDeliveryQueue.PendingFileName));
+            Publish();
+
+            // Past the fetch window and the reconciliation, and refetched then, the universe-only trade stays OLDCO's alone
+            RunDaily("20261218", "20270125");
+            Process("20270126", [.. trades.Select(x => x.Replace("2026-12-15", "2027-01-25"))]);
+            Publish();
+            CollectionAssert.AreEqual(new[] { "Bob Lee" }, Read(_processed, "reus.csv").Select(x => x.Split(',')[4]));
+            CollectionAssert.AreEqual(new[] { "OLDCO " }, DeliveredUniverse().Where(x => x.Contains("Ann Poe")).Select(x => x[..6]));
         }
 
         [TestCase(true)]
@@ -293,7 +301,7 @@ namespace QuantConnect.DataLibrary.Tests
         }
 
         [Test]
-        public void TradeWrittenWithoutMapFilesReachesTheUniverseWhenTheyReturn()
+        public void RunWithoutMapFilesWritesNothingAndTheMapsReturnBothOutputs()
         {
             Deliver("aapl.csv", Line("20261207", "20261207", "20261206", "Jane Doe"));
             Deliver(Path.Combine("universe", "20261207.csv"), $"{Sid},AAPL,{Row("20261207", "20261206", "Jane Doe")}");
@@ -301,13 +309,86 @@ namespace QuantConnect.DataLibrary.Tests
             var mapFiles = Path.Combine(_root, "data", "equity", "usa", "map_files");
             Directory.Move(mapFiles, mapFiles + "-away");
             Process("20261209", trades);
+            // Without the maps the ticker's file may be another company's
+            Assert.IsFalse(File.Exists(Path.Combine(_output, "aapl.csv")));
             CollectionAssert.IsEmpty(UniverseFiles(_output));
             Publish();
 
             Directory.Move(mapFiles + "-away", mapFiles);
             Process("20261210", trades);
-            Assert.IsFalse(File.Exists(Path.Combine(_output, "aapl.csv")));
+            StringAssert.StartsWith("20261210,", Read(_output, "aapl.csv").Single(x => x.Contains("John Roe")));
             StringAssert.Contains("John Roe", Read(_output, Path.Combine("universe", "20261210.csv")).Single());
+        }
+
+        [Test]
+        public void RefetchDuringAMapOutageAfterARenameWritesNothing()
+        {
+            AddMapFile("cnr", "19980102,ceix", "20261215,ceix", "20501231,cnr");
+            Deliver("aapl.csv", Line("20261207", "20261207", "20261206", "Jane Doe"));
+            Deliver(Path.Combine("universe", "20261207.csv"), $"{Sid},AAPL,{Row("20261207", "20261206", "Jane Doe")}");
+            string[] trades = [Trade("2026-12-14", "2026-12-15", "2026-12-15", "John Roe", "CEIX", "2026-12-10")];
+            Process("20261216", trades);
+            StringAssert.Contains("John Roe", Read(_output, "cnr.csv").Single());
+            Publish();
+
+            var mapFiles = Path.Combine(_root, "data", "equity", "usa", "map_files");
+            Directory.Move(mapFiles, mapFiles + "-away");
+            Process("20261217", trades);
+            Publish();
+            Directory.Move(mapFiles + "-away", mapFiles);
+            Process("20261218", trades);
+
+            Assert.IsFalse(File.Exists(Path.Combine(_processed, "ceix.csv")));
+            Assert.IsFalse(File.Exists(Path.Combine(_output, "cnr.csv")));
+            CollectionAssert.IsEmpty(UniverseFiles(_output));
+        }
+
+        [Test]
+        public void PartialPublicationRepairedAfterAMissedRunStaysOnceThroughTheReconciliation()
+        {
+            Deliver("aapl.csv", Line("20261207", "20261207", "20261206", "Jane Doe"));
+            Deliver(Path.Combine("universe", "20261207.csv"), $"{Sid},AAPL,{Row("20261207", "20261206", "Jane Doe")}");
+            Process("20261209", Trade("2026-12-07", "2026-12-08", "2026-12-08", "John Roe"));
+            var published = Path.Combine("universe", "20261209.csv");
+            Deliver(published, Read(_output, published));
+            Directory.Delete(_output, true);
+
+            // 12-10 does not run; the repair dates the ticker row two days after the universe row
+            RunDaily("20261211", "20270131");
+            Assert.AreEqual(1, Read(_processed, "aapl.csv").Count(x => x.Contains("John Roe")));
+            Assert.AreEqual(1, DeliveredUniverse().Count(x => x.Contains("John Roe")));
+        }
+
+        [Test]
+        public void TradeRelabeledWithItsCompanysLaterTickerMapsToThatCompany()
+        {
+            // Frank's traded as FI until 2021-10-01, then as XPRO; Fiserv took FI in 2023
+            AddMapFile("xpro", "20130809,fi", "20211001,fi", "20501231,xpro");
+            AddMapFile("fisv", "19980102,fisv", "20230606,fisv", "20501231,fi");
+            Process("20250601",
+                Trade("2021-10-08", "2025-05-20", "2025-05-20", "Jane Doe", "FI", "2021-10-07"),
+                Trade("2021-10-08", "2021-10-09", "2021-10-09", "John Roe", "FI", "2021-10-07"));
+
+            var universe = Directory.GetFiles(Path.Combine(_output, "universe")).SelectMany(File.ReadAllLines).ToList();
+            // Quiver's 2025 label means Fiserv; its 2021 one, the company that had just left FI
+            StringAssert.StartsWith("FISV R735QTJ8XC9X,", universe.Single(x => x.Contains("Jane Doe")));
+            StringAssert.StartsWith("FI ", universe.Single(x => x.Contains("John Roe")));
+        }
+
+        [Test]
+        public void ReuploadOfAnOldUniverseOnlyTradeAddsNothing()
+        {
+            // The old ASX was delisted in April 2018 and another company took ASX the next day
+            AddMapFile("asx", "19980102,asx", "20180429,asx");
+            AddMapFile("ase", "19980102,ase", "20180429,ase", "20501231,asx");
+            Process("20180825", Trade("2018-08-20", "2018-08-20", "2018-08-20", "Jane Doe", "ASX", "2017-08-14"));
+            StringAssert.StartsWith("ASX R735QTJ8XC9X,ASX,", Read(_output, Path.Combine("universe", "20180821.csv")).Single());
+            CollectionAssert.IsEmpty(Directory.GetFiles(_output, "*.csv"));
+            Directory.CreateDirectory(_processed);
+            Publish();
+
+            Process("20261216", Trade("2018-08-20", "2026-12-15", "2026-12-15", "Jane Doe", "ASX", "2017-08-14"));
+            CollectionAssert.IsEmpty(Directory.GetFiles(_output, "*.csv", SearchOption.AllDirectories).Where(x => !x.EndsWith(QuiverDeliveryQueue.PendingFileName)));
         }
 
         private void AddMapFile(string ticker, params string[] rows)
@@ -488,6 +569,21 @@ namespace QuantConnect.DataLibrary.Tests
             Directory.CreateDirectory(Path.GetDirectoryName(path));
             File.WriteAllLines(path, lines);
         }
+
+        /// <summary>
+        /// Daily runs, each published, whose response has only an unrelated trade
+        /// </summary>
+        private void RunDaily(string first, string last)
+        {
+            var end = DateTime.ParseExact(last, "yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture);
+            for (var date = DateTime.ParseExact(first, "yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture); date <= end; date = date.AddDays(1))
+            {
+                Process($"{date:yyyyMMdd}", Trade($"{date.AddDays(-2):yyyy-MM-dd}", $"{date.AddDays(-1):yyyy-MM-dd}", $"{date.AddDays(-1):yyyy-MM-dd}", "Zed Doe", "UWHR", $"{date.AddDays(-3):yyyy-MM-dd}"));
+                Publish();
+            }
+        }
+
+        private string[] DeliveredUniverse() => Directory.GetFiles(Path.Combine(_processed, "universe")).SelectMany(File.ReadAllLines).ToArray();
 
         private static string[] Read(string folder, string name) => File.ReadAllLines(Path.Combine(folder, name));
 

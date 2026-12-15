@@ -110,7 +110,7 @@ namespace QuantConnect.DataProcessing
                 // added; delivered ones are skipped
                 foreach (var trade in trades.Where(x => x.UploadDate >= lastDate.AddDays(-LookbackDays)))
                 {
-                    _queue.Add(Normalize(trade.Ticker), trade.ToString(), MapDate(trade));
+                    _queue.Add(Normalize(trade.Ticker), trade.ToString(), MapDate(trade), Labeled(trade));
                 }
                 var universeDate = UniverseDate(today);
                 // Live reads the file of its current day, so today's file, once delivered, takes no more rows
@@ -130,23 +130,29 @@ namespace QuantConnect.DataProcessing
         /// </summary>
         private bool FirstBuild(List<RawQuiverCongressDataPoint> trades, DateTime today, QuiverEquityMap map)
         {
+            if (!map.Available)
+            {
+                Log.Error("QuiverCongressDataDownloader.Run(): The first build needs the map files");
+                return false;
+            }
             var stopwatch = Stopwatch.StartNew();
             var congressTradesByDate = trades
                 .Select(x =>
                 {
+                    var labeled = Labeled(x);
                     // RecordDate is read as the upload date
                     var filedDay = ExchangeHours.GetNextTradingDay(x.ReportDate.Value.Date);
                     x.UploadDate = x.UploadDate is { } uploaded && !BulkUploadDays.Contains(uploaded.Date) && uploaded.Date > filedDay
                         ? uploaded.Date
                         : filedDay;
-                    return (Date: x.UploadDate.Value, Trade: x);
+                    return (Date: x.UploadDate.Value, Trade: x, Labeled: labeled);
                 })
                 .Where(x => x.Date < today)
                 // Quiver can list a trade under several upload dates or formats: a ticker file holds it once, on its
                 // earliest date
                 .GroupBy(x => (Normalize(x.Trade.Ticker), Identity(x.Trade.ToString())))
                 .Select(x => x.MinBy(y => y.Date))
-                .GroupBy(x => x.Date, x => x.Trade)
+                .GroupBy(x => x.Date, x => (x.Trade, x.Labeled))
                 .OrderBy(x => x.Key)
                 .ToDictionary(x => x.Key, x => x.ToList());
             Log.Trace($"QuiverCongressDataDownloader.Run(): First build: {congressTradesByDate.Sum(x => x.Value.Count)} trades");
@@ -156,19 +162,19 @@ namespace QuantConnect.DataProcessing
             var universeRowsByDate = new Dictionary<DateTime, List<string>>();
             foreach (var (processDate, dayTrades) in congressTradesByDate)
             {
-                foreach (var congressTrade in dayTrades)
+                foreach (var (congressTrade, labeled) in dayTrades)
                 {
                     var ticker = Normalize(congressTrade.Ticker);
                     var curRow = congressTrade.ToString();
                     // The ticker names the company on the trade's own date, not on its publication
-                    var issuer = map.Available ? map.Find(ticker, MapDate(congressTrade)) : null;
-                    if (map.Available && issuer == null)
+                    var issuer = map.Find(ticker, MapDate(congressTrade), labeled);
+                    if (issuer == null)
                     {
                         invalidTickers.Add($"{ticker} {MapDate(congressTrade):yyyyMMdd}");
                     }
 
-                    // A subscription reads the file of its company's ticker on the row's day, which a rename changes
-                    if (map.FileTicker(issuer, ticker, processDate) is { } file)
+                    // A subscription reads the file of its company's ticker on the row's day; a delisted company has none
+                    if ((issuer == null ? ticker : issuer.Ticker(processDate)) is { } file)
                     {
                         if (!congressTradesByTicker.TryGetValue(file, out var tickerRows))
                         {
@@ -200,6 +206,12 @@ namespace QuantConnect.DataProcessing
             Log.Trace($"QuiverCongressDataDownloader.Run(): Finished in {stopwatch.Elapsed.ToStringInvariant(null)}");
             return true;
         }
+
+        /// <summary>
+        /// When Quiver last labeled a trade with its ticker: it relabels past trades with their company's later ticker
+        /// </summary>
+        private static DateTime? Labeled(RawQuiverCongressDataPoint trade) =>
+            trade.LastModified > trade.UploadDate ? trade.LastModified : trade.UploadDate ?? trade.LastModified;
 
         /// <summary>
         /// The date a trade's ticker named its company: the trade's, else its filing's
