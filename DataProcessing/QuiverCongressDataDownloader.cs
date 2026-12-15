@@ -45,8 +45,9 @@ namespace QuantConnect.DataProcessing
 
         private const int LookbackDays = 7;
 
-        // Days Quiver re-uploaded its whole House history
-        private static readonly HashSet<DateTime> BulkUploadDays = [new(2023, 11, 16), new(2025, 5, 20)];
+        // Upload dates of Quiver's bulk loads, not of availability: its first load of the history before it
+        // (29,793 trades) and its re-upload of every House trade (48,502), both with median filing lags over 900 days
+        private static readonly HashSet<DateTime> BulkUploadDays = [new(2020, 7, 26), new(2025, 5, 20)];
 
         /// <summary>
         /// Creates a new instance of <see cref="QuiverCongress"/>
@@ -107,9 +108,9 @@ namespace QuantConnect.DataProcessing
                 var lastDate = LastDeliveredDate();
 
                 // The first build dates a trade when it was both public and in Quiver: the later of the NYSE trading
-                // day after its filing and its upload. Quiver re-modified every House trade on its bulk days, resetting
-                // their upload times, so those trades are dated by the filing alone. After that a run adds the trades it finds undelivered and dates them with its own day.
-                // A delivered row never moves and none lands in a past file.
+                // day after its filing and its upload. A trade uploaded on a bulk day is dated by its filing alone. After
+                // that a run adds the trades it finds undelivered and dates them with its own day. A delivered row never
+                // moves and none lands in a past file.
                 if (lastDate != null && (delivered.Values.Any(rows => rows.Values.Any(x => x.StartsWith($"{today:yyyyMMdd},"))) ||
                     UniverseDate(today) == today && File.Exists(Path.Combine(_processedFolder, "universe", $"{today:yyyyMMdd}.csv"))))
                 {

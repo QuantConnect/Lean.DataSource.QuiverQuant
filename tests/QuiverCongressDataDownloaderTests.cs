@@ -93,13 +93,30 @@ namespace QuantConnect.DataLibrary.Tests
             Directory.Delete(_root, true);
         }
 
+        [TestCase("2020-07-26", "2020-03-06", "20200309", "2020-02-27", "20200228", "20200301.csv")]
+        [TestCase("2025-05-20", "2024-11-27", "20241129", "2024-11-08", "20241111", "20241201.csv")]
+        public void FirstBuildDatesBulkUploadedTradesTheTradingDayAfterTheirFiling(string bulkUploadDay, string filed, string dated,
+            string otherFiled, string otherDated, string otherUniverseFile)
+        {
+            // Both trades carry the upload date of one of Quiver's bulk loads, long after their filing
+            Process("20261211",
+                Trade(filed, bulkUploadDay, bulkUploadDay, "Jane Doe"),
+                Trade(otherFiled, bulkUploadDay, bulkUploadDay, "John Roe"));
+
+            CollectionAssert.AreEquivalent(new[]
+            {
+                Line(dated, dated, filed.Replace("-", ""), "Jane Doe"),
+                Line(otherDated, otherDated, otherFiled.Replace("-", ""), "John Roe")
+            }, Read(_output, "aapl.csv"));
+            CollectionAssert.Contains(UniverseFiles(_output), otherUniverseFile);
+        }
+
         [Test]
         public void FirstBuildDatesTradesTheTradingDayAfterTheirFiling()
         {
-            // Quiver reset the upload and last modified times of both trades in a bulk re-modification
             Process("20261211",
-                Trade("2026-11-06", "2025-05-20", "2025-05-20", "Jane Doe"),
-                Trade("2026-11-25", "2025-05-20", "2025-05-20", "John Roe"));
+                Trade("2026-11-06", "2026-11-06", "2026-11-06", "Jane Doe"),
+                Trade("2026-11-25", "2026-11-25", "2026-11-25", "John Roe"));
 
             // A Friday filing is dated Monday; the day before Thanksgiving is dated the Friday after it
             CollectionAssert.AreEqual(new[]
