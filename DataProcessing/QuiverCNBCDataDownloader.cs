@@ -39,9 +39,10 @@ namespace QuantConnect.DataProcessing
 
         /// <summary>
         /// The fewest days a run fetches back from its processing date, whatever the configuration: a run that is
-        /// skipped or fails leaves its rows to a later run, which finds them only when its window reaches their day
+        /// skipped or fails leaves its rows to a later run, which finds them only when its window reaches their day.
+        /// Quiver uploads some advice late: 3.9% of 2026's more than 7 days after it aired, 0.1% more than 14
         /// </summary>
-        public const int MinimumLookbackDays = 7;
+        public const int MinimumLookbackDays = 14;
 
         /// <summary>
         /// Creates a new instance of <see cref="QuiverCNBC"/>

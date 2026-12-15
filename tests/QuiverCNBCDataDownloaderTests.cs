@@ -139,6 +139,15 @@ namespace QuantConnect.DataLibrary.Tests
         }
 
         [Test]
+        public void AdviceUploadedTwoWeeksLateIsInTheWindow()
+        {
+            // Aired on 11-24, uploaded on 12-08, as Quiver's late batches are
+            RunWindow("20261210", new() { [new(2026, 11, 24)] = [Advice("Jim Cramer", "Late", uploaded: "2026-12-08T15:00:00.000")] });
+
+            StringAssert.Contains("Jim Cramer", Read("aapl.csv").Single());
+        }
+
+        [Test]
         public void ReplayGivesARunOnlyTheAdviceUploadedBeforeIt()
         {
             using (var downloader = new QuiverCNBCDataDownloader(Path.Combine(_root, "output"), Path.Combine(_root, "processed"), "token"))
