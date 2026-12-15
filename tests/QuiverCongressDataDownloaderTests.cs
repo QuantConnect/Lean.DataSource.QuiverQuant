@@ -125,6 +125,33 @@ namespace QuantConnect.DataLibrary.Tests
         }
 
         [Test]
+        public void TradeListedTwiceIsWrittenOnceAndALaterRunKeepsIt()
+        {
+            // Quiver lists one trade under two upload dates, and once more reformatted
+            string[] trades =
+            [
+                Trade("2026-11-06", "2026-11-10", "2026-11-10", "Jane Doe"),
+                Trade("2026-11-06", "2026-11-18", "2026-11-18", "Jane Doe"),
+                Trade("2026-11-06", "2026-11-18", "2026-11-18", "Jane Doe").Replace("\"5.0\"", "\"5\"")
+            ];
+            Process("20261211", trades);
+            CollectionAssert.AreEqual(new[] { Line("20261110", "20261110", "20261106", "Jane Doe") }, Read(_output, "aapl.csv"));
+            CollectionAssert.AreEqual(new[] { "20261110.csv" }, UniverseFiles(_output));
+            Directory.CreateDirectory(_processed);
+            Publish();
+
+            // A later run that adds a trade to the ticker keeps the delivered row, once
+            Process("20261215", [.. trades, Trade("2026-12-10", "2026-12-14", "2026-12-14", "John Roe")]);
+
+            CollectionAssert.AreEqual(new[]
+            {
+                Line("20261110", "20261110", "20261106", "Jane Doe"),
+                Line("20261215", "20261214", "20261210", "John Roe")
+            }, Read(_output, "aapl.csv"));
+            CollectionAssert.AreEqual(new[] { "20261215.csv" }, UniverseFiles(_output));
+        }
+
+        [Test]
         public void DailyRunDatesNewTradesWithItselfAndKeepsTheDeliveredRows()
         {
             Deliver("aapl.csv", Line("20261206", "20261205", "20261202", "Jane Doe"));

@@ -133,22 +133,13 @@ namespace QuantConnect.DataProcessing
 
                 var congressTradesByDate = dated
                     .Where(x => !delivered.TryGetValue(Normalize(x.Trade.Ticker), out var rows) || !rows.ContainsKey(Identity(x.Trade.ToString())))
+                    // Quiver can list a trade under several upload dates or formats: a ticker file holds it once, on its
+                    // earliest date, since a later run keeps one delivered row per trade
+                    .GroupBy(x => (Normalize(x.Trade.Ticker), Identity(x.Trade.ToString())))
+                    .Select(x => x.MinBy(y => y.Date))
                     .GroupBy(x => x.Date, x => x.Trade)
                     .OrderBy(x => x.Key)
-                    .ToDictionary(kvp => kvp.Key, kvp =>
-                    {
-                        // A Congressperson can make the same trade more than once per day
-                        // To avoid confusion, we will group the same trades and sum their amount
-                        var values = kvp.ToList();
-                        var duplicates = kvp.GroupBy(x => $"{x.Ticker},{x}").Where(x => x.Count() > 1);
-                        foreach (var duplicate in duplicates)
-                        {
-                            var trade = duplicate.FirstOrDefault();
-                            values.RemoveAll(x => duplicate.Key == $"{x.Ticker},{x}");
-                            values.Add(trade);
-                        }
-                        return values;
-                    });
+                    .ToDictionary(x => x.Key, x => x.ToList());
                 Log.Trace($"QuiverCongressDataDownloader.Run(): {(lastDate == null ? "First build" : $"Adding trades uploaded since {lastDate.Value.AddDays(-LookbackDays):yyyyMMdd} on {today:yyyyMMdd}")}: {congressTradesByDate.Sum(x => x.Value.Count)} trades");
 
                 var mapFileProvider = new LocalZipMapFileProvider();
@@ -229,10 +220,6 @@ namespace QuantConnect.DataProcessing
             .Replace("-", ".");
 
         /// <summary>
-        /// What identifies a trade in its row: filing, trade date, member, direction and amount. Quiver resets the
-        /// upload date and may reformat other columns when it re-uploads a trade
-        /// </summary>
-        /// <summary>
         /// The universe file of a day's trades. A file is selected at the end of its day, and a universe selected on
         /// Saturday or Sunday is replaced by Monday's before the open, so Friday's and Saturday's trades go in Sunday's.
         /// </summary>
@@ -243,6 +230,10 @@ namespace QuantConnect.DataProcessing
             _ => date
         };
 
+        /// <summary>
+        /// What identifies a trade in its row: filing, trade date, member, direction and amount. Quiver resets the
+        /// upload date and may reformat other columns when it re-uploads a trade
+        /// </summary>
         private static string Identity(string row) => string.Join(",", row.Split(',').Skip(1).Take(6));
 
         private static readonly Lazy<SecurityExchangeHours> _exchangeHours =
