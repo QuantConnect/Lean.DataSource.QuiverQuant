@@ -171,6 +171,57 @@ namespace QuantConnect.DataLibrary.Tests
             CollectionAssert.AreEqual(new[] { $"20260309: {Sid},AAPL,20260305,1,Steve Weiss,bearish", $"20260408: {Sid},AAPL,20260306,0,Jim Cramer,Late" }, universe);
         }
 
+        [TestCase(null)]
+        [TestCase("2026-03-06T15:00:00.000")]
+        public void HistoryRebuildPublishesAdviceNoEarlierThanTheDayAfterTheDayItIsFor(string uploaded)
+        {
+            // Advice for 03-10 with no upload time, or one before its day
+            var upload = uploaded == null ? "null" : $"\"{uploaded}\"";
+            var responses = new Dictionary<DateTime, string>
+            {
+                [new(2026, 3, 10)] = $$"""[{"Ticker": "AAPL", "Traders": "Jim Cramer", "Notes": "early", "Direction": "Buy", "Upload_Time": {{upload}}}]"""
+            };
+            for (var day = new DateTime(2026, 3, 2); day <= new DateTime(2026, 3, 12); day = day.AddDays(1))
+            {
+                using var downloader = new QuiverCNBCDataDownloader(Path.Combine(_root, "output"), Path.Combine(_root, "processed"), "token");
+                downloader.RunHistory(responses, day.AddHours(6));
+                Publish();
+            }
+
+            // The run of 03-11 is the first to fetch 03-10
+            CollectionAssert.AreEqual(new[] { "20260312,20260310,0,Jim Cramer,early" }, File.ReadAllLines(Path.Combine(_processed, "aapl.csv")));
+            CollectionAssert.AreEqual(new[] { "20260312.csv" }, Directory.GetFiles(Path.Combine(_processed, "universe")).Select(Path.GetFileName));
+        }
+
+        [Test]
+        public void WeekendRenameKeepsOneCopyOfEachOutputPastTheWindow()
+        {
+            // FNGU becomes FNGA on Monday 03-03: Saturday's ticker row is FNGU's, Monday's universe row FNGA's
+            AddMapFileRows("fngu", "19980102,fngu", "20250302,fngu", "20501231,fnga");
+            Run("20250301", "20250227", Advice("Jim Cramer", "levered", ticker: "FNGU"));
+            StringAssert.StartsWith("20250301,", Read("fngu.csv").Single());
+            StringAssert.StartsWith("FNGU R735QTJ8XC9X,FNGA,", Read(Path.Combine("universe", "20250303.csv")).Single());
+            Publish();
+
+            RunDaily("20250302", "20250415");
+            Assert.IsFalse(File.Exists(Path.Combine(_processed, "fnga.csv")));
+            Assert.AreEqual(1, DeliveredUniverse().Count(x => x.Contains("levered")));
+        }
+
+        [Test]
+        public void PartialPublicationRepairedAfterAMissedRunStaysOnceThroughTheReconciliation()
+        {
+            Run("20261209", "20261123", Advice("Jim Cramer", "catalyst"));
+            var published = Path.Combine("universe", "20261209.csv");
+            Deliver(published, Read(published));
+            Directory.Delete(_output, true);
+
+            // 12-10 does not run; the repair dates the ticker row two days after the universe row
+            RunDaily("20261211", "20270131");
+            Assert.AreEqual(1, File.ReadAllLines(Path.Combine(_processed, "aapl.csv")).Length);
+            Assert.AreEqual(1, DeliveredUniverse().Count(x => x.Contains("catalyst")));
+        }
+
         [Test]
         public void RunThatCrossesMidnightPublishesForTheDayAfterItEnds()
         {
@@ -367,6 +418,27 @@ namespace QuantConnect.DataLibrary.Tests
             using var downloader = new QuiverCNBCDataDownloader(Path.Combine(_root, "output"), Path.Combine(_root, "processed"), "token");
             downloader.AddFetched($"[{string.Join(",", advice)}]", Parse(adviceDate));
             Assert.IsTrue(downloader.Flush(Parse(availableDate)));
+        }
+
+        /// <summary>
+        /// Daily runs, each published, whose response has only unrelated advice
+        /// </summary>
+        private void RunDaily(string first, string last)
+        {
+            for (var date = Parse(first); date <= Parse(last); date = date.AddDays(1))
+            {
+                Run($"{date:yyyyMMdd}", $"{date.AddDays(-2):yyyyMMdd}", Advice("Steve Weiss", "bearish", "Sell", "UWHR"));
+                Publish();
+            }
+        }
+
+        private string[] DeliveredUniverse() => Directory.GetFiles(Path.Combine(_processed, "universe")).SelectMany(File.ReadAllLines).ToArray();
+
+        private void AddMapFileRows(string name, params string[] rows)
+        {
+            using var zip = ZipFile.Open(Path.Combine(_root, "data", "equity", "usa", "map_files", "map_files_20261128.zip"), ZipArchiveMode.Update);
+            using var writer = new StreamWriter(zip.CreateEntry($"{name}.csv").Open());
+            writer.Write(string.Concat(rows.Select(x => $"{x},Q\n")));
         }
 
         private static DateTime Parse(string date) => DateTime.ParseExact(date, "yyyyMMdd", System.Globalization.CultureInfo.InvariantCulture);

@@ -89,7 +89,8 @@ namespace QuantConnect.DataProcessing
         /// <returns>False when a file could not be written</returns>
         public bool RunHistory(IEnumerable<KeyValuePair<DateTime, string>> responses, DateTime runTime)
         {
-            foreach (var (adviceDate, response) in responses)
+            // A run fetches days before its own, whatever their upload time says
+            foreach (var (adviceDate, response) in responses.Where(x => x.Key < runTime.Date))
             {
                 AddFetched(response, adviceDate, runTime);
             }
