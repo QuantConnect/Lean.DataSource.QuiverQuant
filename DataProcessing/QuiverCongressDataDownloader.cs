@@ -110,9 +110,10 @@ namespace QuantConnect.DataProcessing
                 // day after its filing and its upload. Quiver re-modified every House trade on its bulk days, resetting
                 // their upload times, so those trades are dated by the filing alone. After that a run adds the trades it finds undelivered and dates them with its own day.
                 // A delivered row never moves and none lands in a past file.
-                if (lastDate != null && File.Exists(Path.Combine(_processedFolder, "universe", $"{today:yyyyMMdd}.csv")))
+                if (lastDate != null && (delivered.Values.Any(rows => rows.Values.Any(x => x.StartsWith($"{today:yyyyMMdd},"))) ||
+                    UniverseDate(today) == today && File.Exists(Path.Combine(_processedFolder, "universe", $"{today:yyyyMMdd}.csv"))))
                 {
-                    // Live drops rows added to a file it read: the next day's run adds them to its own file
+                    // Live drops rows added to a file it read: the next day's run adds them with its own day
                     Log.Trace($"QuiverCongressDataDownloader.Run(): {today:yyyyMMdd} is delivered, nothing to add");
                     return true;
                 }
@@ -155,11 +156,11 @@ namespace QuantConnect.DataProcessing
 
                 var invalidTickers = new HashSet<string>();
                 var congressTradesByTicker = new Dictionary<string, List<string>>();
-                
+                var universeRowsByDate = new Dictionary<DateTime, List<string>>();
+
                 foreach (var kvp in congressTradesByDate)
                 {
                     var processDate = kvp.Key;
-                    var universeCsvContents = new List<string>();
 
                     foreach (var congressTrade in kvp.Value)
                     {
@@ -186,15 +187,18 @@ namespace QuantConnect.DataProcessing
 
                         if (sid != null)
                         {
-                            universeCsvContents.Add($"{sid},{ticker},{curRow}");
+                            var universeDate = UniverseDate(processDate);
+                            if (!universeRowsByDate.TryGetValue(universeDate, out var universeRows))
+                            {
+                                // A weekend run adds to the Sunday file an earlier run delivered; live has not read it yet
+                                var path = Path.Combine(_processedFolder, "universe", $"{universeDate:yyyyMMdd}.csv");
+                                universeRowsByDate[universeDate] = universeRows = File.Exists(path) ? [.. File.ReadAllLines(path).Where(x => !string.IsNullOrWhiteSpace(x))] : [];
+                            }
+                            universeRows.Add($"{sid},{ticker},{curRow}");
                         }
                     }
-
-                    if (universeCsvContents.Any())
-                    {
-                        SaveContentToFile(_universeFolder, $"{processDate:yyyyMMdd}", universeCsvContents);
-                    }
                 }
+                universeRowsByDate.DoForEach(kvp => SaveContentToFile(_universeFolder, $"{kvp.Key:yyyyMMdd}", kvp.Value));
 
                 if (invalidTickers.Any())
                 {
@@ -228,6 +232,17 @@ namespace QuantConnect.DataProcessing
         /// What identifies a trade in its row: filing, trade date, member, direction and amount. Quiver resets the
         /// upload date and may reformat other columns when it re-uploads a trade
         /// </summary>
+        /// <summary>
+        /// The universe file of a day's trades. A file is selected at the end of its day, and a universe selected on
+        /// Saturday or Sunday is replaced by Monday's before the open, so Friday's and Saturday's trades go in Sunday's.
+        /// </summary>
+        private static DateTime UniverseDate(DateTime date) => date.DayOfWeek switch
+        {
+            DayOfWeek.Friday => date.AddDays(2),
+            DayOfWeek.Saturday => date.AddDays(1),
+            _ => date
+        };
+
         private static string Identity(string row) => string.Join(",", row.Split(',').Skip(1).Take(6));
 
         private static readonly Lazy<SecurityExchangeHours> _exchangeHours =

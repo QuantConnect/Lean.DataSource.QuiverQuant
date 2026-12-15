@@ -52,12 +52,12 @@ namespace QuantConnect.DataLibrary.Tests
             var data = Path.Combine(_root, "data");
             var mapFiles = Path.Combine(data, "equity", "usa", "map_files");
             Directory.CreateDirectory(mapFiles);
-            using (var zip = ZipFile.Open(Path.Combine(mapFiles, "map_files_20261201.zip"), ZipArchiveMode.Create))
+            using (var zip = ZipFile.Open(Path.Combine(mapFiles, "map_files_20261128.zip"), ZipArchiveMode.Create))
             using (var writer = new StreamWriter(zip.CreateEntry("aapl.csv").Open()))
             {
                 writer.Write("19980102,aapl,Q\n20501231,aapl,Q\n");
             }
-            using (var zip = ZipFile.Open(Path.Combine(mapFiles, "map_files_20261201.zip"), ZipArchiveMode.Update))
+            using (var zip = ZipFile.Open(Path.Combine(mapFiles, "map_files_20261128.zip"), ZipArchiveMode.Update))
             {
                 // KAL maps until 2010, then names a security whose history starts before 1998
                 using (var writer = new StreamWriter(zip.CreateEntry("kal.csv").Open()))
@@ -80,7 +80,7 @@ namespace QuantConnect.DataLibrary.Tests
 
             _dataFolder = Config.Get("data-folder");
             Config.Set("data-folder", data);
-            Config.Set("map-file-provider-lookup-date", "20261201");
+            Config.Set("map-file-provider-lookup-date", "20261128");
             Globals.Reset();
         }
 
@@ -97,7 +97,7 @@ namespace QuantConnect.DataLibrary.Tests
         public void FirstBuildDatesTradesTheTradingDayAfterTheirFiling()
         {
             // Quiver reset the upload and last modified times of both trades in a bulk re-modification
-            Process("20261214",
+            Process("20261211",
                 Trade("2026-11-06", "2025-05-20", "2025-05-20", "Jane Doe"),
                 Trade("2026-11-25", "2025-05-20", "2025-05-20", "John Roe"));
 
@@ -107,62 +107,62 @@ namespace QuantConnect.DataLibrary.Tests
                 Line("20261109", "20261109", "20261106", "Jane Doe"),
                 Line("20261127", "20261127", "20261125", "John Roe")
             }, Read(_output, "aapl.csv"));
-            CollectionAssert.AreEqual(new[] { "20261109.csv", "20261127.csv" }, UniverseFiles(_output));
+            CollectionAssert.AreEqual(new[] { "20261109.csv", "20261129.csv" }, UniverseFiles(_output));
         }
 
         [Test]
         public void FirstBuildDatesATradeUploadedLateByItsUpload()
         {
-            Process("20261214",
+            Process("20261211",
                 Trade("2026-11-06", "2026-11-06", "2026-11-06", "Jane Doe"),
-                Trade("2026-11-25", "2026-12-11", "2026-12-11", "John Roe"));
+                Trade("2026-11-25", "2026-12-08", "2026-12-08", "John Roe"));
 
             CollectionAssert.AreEqual(new[]
             {
                 Line("20261109", "20261109", "20261106", "Jane Doe"),
-                Line("20261211", "20261211", "20261125", "John Roe")
+                Line("20261208", "20261208", "20261125", "John Roe")
             }, Read(_output, "aapl.csv"));
         }
 
         [Test]
         public void DailyRunDatesNewTradesWithItselfAndKeepsTheDeliveredRows()
         {
-            Deliver("aapl.csv", Line("20261209", "20261208", "20261205", "Jane Doe"));
-            Deliver(Path.Combine("universe", "20261209.csv"), $"{Sid},AAPL,{Row("20261208", "20261205", "Jane Doe")}");
+            Deliver("aapl.csv", Line("20261206", "20261205", "20261202", "Jane Doe"));
+            Deliver(Path.Combine("universe", "20261206.csv"), $"{Sid},AAPL,{Row("20261205", "20261202", "Jane Doe")}");
 
-            Process("20261211",
+            Process("20261208",
                 // Delivered, then re-modified and re-uploaded by Quiver: it stays where it was
-                Trade("2026-12-05", "2026-12-10", "2026-12-10", "Jane Doe"),
+                Trade("2026-12-02", "2026-12-07", "2026-12-07", "Jane Doe"),
                 // Uploaded after the last delivered day: live first gets it with this run
-                Trade("2026-12-09", "2026-12-10", "2026-12-10", "John Roe"));
+                Trade("2026-12-06", "2026-12-07", "2026-12-07", "John Roe"));
 
             CollectionAssert.AreEqual(new[]
             {
-                Line("20261209", "20261208", "20261205", "Jane Doe"),
-                Line("20261211", "20261210", "20261209", "John Roe")
+                Line("20261206", "20261205", "20261202", "Jane Doe"),
+                Line("20261208", "20261207", "20261206", "John Roe")
             }, Read(_output, "aapl.csv"));
-            CollectionAssert.AreEqual(new[] { "20261211.csv" }, UniverseFiles(_output));
-            CollectionAssert.AreEqual(new[] { $"{Sid},AAPL,{Row("20261210", "20261209", "John Roe")}" },
-                Read(_output, Path.Combine("universe", "20261211.csv")));
+            CollectionAssert.AreEqual(new[] { "20261208.csv" }, UniverseFiles(_output));
+            CollectionAssert.AreEqual(new[] { $"{Sid},AAPL,{Row("20261207", "20261206", "John Roe")}" },
+                Read(_output, Path.Combine("universe", "20261208.csv")));
         }
 
         [Test]
         public void SecondRunOnADayWritesNothingAndTheNextDayAddsItsTrades()
         {
-            Deliver("aapl.csv", Line("20261211", "20261210", "20261209", "Jane Doe"));
-            Deliver(Path.Combine("universe", "20261211.csv"), $"{Sid},AAPL,{Row("20261210", "20261209", "Jane Doe")}");
-            string[] trades = [Trade("2026-12-09", "2026-12-10", "2026-12-10", "Jane Doe"), Trade("2026-12-10", "2026-12-11", "2026-12-11", "John Roe")];
+            Deliver("aapl.csv", Line("20261208", "20261207", "20261206", "Jane Doe"));
+            Deliver(Path.Combine("universe", "20261208.csv"), $"{Sid},AAPL,{Row("20261207", "20261206", "Jane Doe")}");
+            string[] trades = [Trade("2026-12-06", "2026-12-07", "2026-12-07", "Jane Doe"), Trade("2026-12-07", "2026-12-08", "2026-12-08", "John Roe")];
 
             // Live drops rows added to a file it read
-            Process("20261211", trades);
+            Process("20261208", trades);
             CollectionAssert.IsEmpty(UniverseFiles(_output));
 
-            Process("20261212", trades);
-            CollectionAssert.AreEqual(new[] { "20261212.csv" }, UniverseFiles(_output));
+            Process("20261209", trades);
+            CollectionAssert.AreEqual(new[] { "20261209.csv" }, UniverseFiles(_output));
             CollectionAssert.AreEqual(new[]
             {
-                Line("20261211", "20261210", "20261209", "Jane Doe"),
-                Line("20261212", "20261211", "20261210", "John Roe")
+                Line("20261208", "20261207", "20261206", "Jane Doe"),
+                Line("20261209", "20261208", "20261207", "John Roe")
             }, Read(_output, "aapl.csv"));
         }
 
@@ -174,14 +174,14 @@ namespace QuantConnect.DataLibrary.Tests
                 Trade("2005-03-01", "2025-05-20", "2025-05-20", "Jane Doe", "KAL"),
                 Trade("2020-03-02", "2025-05-20", "2025-05-20", "John Roe", "KAL")
             ];
-            Process("20261214", trades);
+            Process("20261211", trades);
 
             CollectionAssert.AreEqual(new[] { Line("20050302", "20050302", "20050301", "Jane Doe") }, Read(_output, "kal.csv"));
             Directory.CreateDirectory(_processed);
             Publish();
 
             // A daily run with the same response finds the mappable row delivered and still cannot map the other
-            Process("20261215", trades);
+            Process("20261212", trades);
             Assert.IsFalse(File.Exists(Path.Combine(_output, "kal.csv")));
             CollectionAssert.IsEmpty(UniverseFiles(_output));
         }
@@ -189,18 +189,53 @@ namespace QuantConnect.DataLibrary.Tests
         [Test]
         public void DailyRunAddsATradeUploadedAfterTheLastRunOnItsDay()
         {
-            Deliver("aapl.csv", Line("20261210", "20261210", "20261209", "Jane Doe"));
-            Deliver(Path.Combine("universe", "20261210.csv"), $"{Sid},AAPL,{Row("20261210", "20261209", "Jane Doe")}");
+            Deliver("aapl.csv", Line("20261207", "20261207", "20261206", "Jane Doe"));
+            Deliver(Path.Combine("universe", "20261207.csv"), $"{Sid},AAPL,{Row("20261207", "20261206", "Jane Doe")}");
 
             // Uploaded on the last delivered day, after that day's run
-            Process("20261211", Trade("2026-12-09", "2026-12-10", "2026-12-10", "John Roe"));
+            Process("20261208", Trade("2026-12-06", "2026-12-07", "2026-12-07", "John Roe"));
 
-            CollectionAssert.AreEqual(new[] { $"{Sid},AAPL,{Row("20261210", "20261209", "John Roe")}" },
-                Read(_output, Path.Combine("universe", "20261211.csv")));
+            CollectionAssert.AreEqual(new[] { $"{Sid},AAPL,{Row("20261207", "20261206", "John Roe")}" },
+                Read(_output, Path.Combine("universe", "20261208.csv")));
         }
 
         [Test]
         public void LiveGetsWhatABacktestGets()
+        {
+            var timeProvider = new ManualTimeProvider(new DateTime(2026, 12, 7, 13, 0, 0));
+            Deliver("aapl.csv", Line("20261207", "20261207", "20261206", "Jane Doe"));
+            Deliver(Path.Combine("universe", "20261207.csv"), $"{Sid},AAPL,{Row("20261207", "20261206", "Jane Doe")}");
+            Publish();
+            var live = CreateLiveEnumerator(new DateTime(2026, 12, 7, 12, 0, 0), timeProvider);
+            var received = ReadLive(live);
+
+            // The day's run, then a second run the same day with a trade uploaded after the first
+            Process("20261208", Trade("2026-12-07", "2026-12-08", "2026-12-08", "John Roe"));
+            Publish();
+            timeProvider.SetCurrentTimeUtc(new DateTime(2026, 12, 8, 13, 0, 0));
+            received.AddRange(ReadLive(live));
+            string[] trades = [Trade("2026-12-07", "2026-12-08", "2026-12-08", "John Roe"), Trade("2026-12-08", "2026-12-08", "2026-12-08", "Ann Poe")];
+            Process("20261208", trades);
+            Publish();
+            timeProvider.SetCurrentTimeUtc(new DateTime(2026, 12, 8, 23, 0, 0));
+            received.AddRange(ReadLive(live));
+            // The next day's run adds what the second one found
+            Process("20261209", trades);
+            Publish();
+            foreach (var time in new[] { new DateTime(2026, 12, 9, 13, 0, 0), new DateTime(2026, 12, 10, 1, 0, 0) })
+            {
+                timeProvider.SetCurrentTimeUtc(time);
+                received.AddRange(ReadLive(live));
+            }
+
+            CollectionAssert.AreEqual(new[] { "20261208 00:00: Jane Doe", "20261209 00:00: John Roe", "20261210 00:00: Ann Poe" }, received);
+            // A backtest reads every file as published
+            CollectionAssert.AreEqual(new[] { "20261207.csv", "20261208.csv", "20261209.csv" },
+                Directory.GetFiles(Path.Combine(_root, "data", "alternative", "quiver", "congresstrading", "universe")).Select(Path.GetFileName).OrderBy(x => x));
+        }
+
+        [Test]
+        public void WeekendTradesGoToTheFileSelectedAtMondaysStart()
         {
             var timeProvider = new ManualTimeProvider(new DateTime(2026, 12, 10, 13, 0, 0));
             Deliver("aapl.csv", Line("20261210", "20261210", "20261209", "Jane Doe"));
@@ -209,38 +244,40 @@ namespace QuantConnect.DataLibrary.Tests
             var live = CreateLiveEnumerator(new DateTime(2026, 12, 10, 12, 0, 0), timeProvider);
             var received = ReadLive(live);
 
-            // The day's run, then a second run the same day with a trade uploaded after the first
-            Process("20261211", Trade("2026-12-10", "2026-12-11", "2026-12-11", "John Roe"));
-            Publish();
-            timeProvider.SetCurrentTimeUtc(new DateTime(2026, 12, 11, 13, 0, 0));
-            received.AddRange(ReadLive(live));
-            string[] trades = [Trade("2026-12-10", "2026-12-11", "2026-12-11", "John Roe"), Trade("2026-12-11", "2026-12-11", "2026-12-11", "Ann Poe")];
+            // Friday's run, a second run on Friday, Saturday's, Sunday's and Monday's, each finding a new trade
+            string[] trades = [Trade("2026-12-10", "2026-12-11", "2026-12-11", "John Roe")];
             Process("20261211", trades);
             Publish();
-            timeProvider.SetCurrentTimeUtc(new DateTime(2026, 12, 11, 23, 0, 0));
-            received.AddRange(ReadLive(live));
-            // The next day's run adds what the second one found
+            trades = [.. trades, Trade("2026-12-11", "2026-12-11", "2026-12-11", "Ann Poe")];
+            Process("20261211", trades);
+            Publish();
             Process("20261212", trades);
             Publish();
-            foreach (var time in new[] { new DateTime(2026, 12, 12, 13, 0, 0), new DateTime(2026, 12, 13, 1, 0, 0) })
+            trades = [.. trades, Trade("2026-12-11", "2026-12-13", "2026-12-13", "Bob Lee")];
+            Process("20261213", trades);
+            Publish();
+            Process("20261214", trades);
+            Publish();
+            foreach (var day in new[] { 11, 12, 13, 14, 15 })
             {
-                timeProvider.SetCurrentTimeUtc(time);
+                timeProvider.SetCurrentTimeUtc(new DateTime(2026, 12, day, 13, 0, 0));
                 received.AddRange(ReadLive(live));
             }
 
-            CollectionAssert.AreEqual(new[] { "20261211 00:00: Jane Doe", "20261212 00:00: John Roe", "20261213 00:00: Ann Poe" }, received);
-            // A backtest reads every file as published
-            CollectionAssert.AreEqual(new[] { "20261210.csv", "20261211.csv", "20261212.csv" },
-                Directory.GetFiles(Path.Combine(_root, "data", "alternative", "quiver", "congresstrading", "universe")).Select(Path.GetFileName).OrderBy(x => x));
+            // Sunday's run finds Sunday's file delivered, which live is reading, so Monday's run adds its trade
+            CollectionAssert.AreEqual(new[] { "20261210", "20261211", "20261212", "20261214" }, Read(_processed, "aapl.csv").Select(x => x[..8]));
+            CollectionAssert.AreEqual(new[] { "20261210.csv", "20261213.csv", "20261214.csv" },
+                Directory.GetFiles(Path.Combine(_processed, "universe")).Select(Path.GetFileName).OrderBy(x => x));
+            CollectionAssert.AreEqual(new[] { "20261211 00:00: Jane Doe", "20261214 00:00: John Roe, Ann Poe", "20261215 00:00: Bob Lee" }, received);
         }
 
         [Test]
         public void DailyRunSkipsADeliveredTradeQuiverReformatted()
         {
-            Deliver("aapl.csv", Line("20261209", "20261208", "20261205", "Jane Doe").Replace(",5.0,", ",5,"));
-            Deliver(Path.Combine("universe", "20261209.csv"), $"{Sid},AAPL,{Row("20261208", "20261205", "Jane Doe").Replace(",5.0,", ",5,")}");
+            Deliver("aapl.csv", Line("20261206", "20261205", "20261202", "Jane Doe").Replace(",5.0,", ",5,"));
+            Deliver(Path.Combine("universe", "20261206.csv"), $"{Sid},AAPL,{Row("20261205", "20261202", "Jane Doe").Replace(",5.0,", ",5,")}");
 
-            Process("20261211", Trade("2026-12-05", "2026-12-10", "2026-12-10", "Jane Doe"));
+            Process("20261208", Trade("2026-12-02", "2026-12-07", "2026-12-07", "Jane Doe"));
 
             Assert.IsFalse(File.Exists(Path.Combine(_output, "aapl.csv")));
         }
@@ -248,10 +285,10 @@ namespace QuantConnect.DataLibrary.Tests
         [Test]
         public void DailyRunWritesNothingWhenEveryTradeIsDelivered()
         {
-            Deliver("aapl.csv", Line("20261209", "20261208", "20261205", "Jane Doe"));
-            Deliver(Path.Combine("universe", "20261209.csv"), $"{Sid},AAPL,{Row("20261208", "20261205", "Jane Doe")}");
+            Deliver("aapl.csv", Line("20261206", "20261205", "20261202", "Jane Doe"));
+            Deliver(Path.Combine("universe", "20261206.csv"), $"{Sid},AAPL,{Row("20261205", "20261202", "Jane Doe")}");
 
-            Process("20261211", Trade("2026-12-05", "2026-12-10", "2026-12-10", "Jane Doe"));
+            Process("20261208", Trade("2026-12-02", "2026-12-07", "2026-12-07", "Jane Doe"));
 
             Assert.IsFalse(File.Exists(Path.Combine(_output, "aapl.csv")));
             CollectionAssert.IsEmpty(UniverseFiles(_output));
