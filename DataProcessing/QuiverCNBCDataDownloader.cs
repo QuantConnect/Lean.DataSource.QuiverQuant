@@ -62,9 +62,10 @@ namespace QuantConnect.DataProcessing
         /// </summary>
         /// <param name="processingDate">The date the run is for</param>
         /// <param name="lookbackDays">The configured days to fetch before it</param>
-        /// <param name="availableDate">The UTC day the new rows become available: the day after the run</param>
+        /// <param name="availableDate">The UTC day the new rows become available, the day after the run: read once
+        /// the window is fetched, so a run that crosses midnight publishes to a file live has not read</param>
         /// <returns>False when the processing date could not be fetched or a file could not be written</returns>
-        public bool RunWindow(DateTime processingDate, int lookbackDays, DateTime availableDate)
+        public bool RunWindow(DateTime processingDate, int lookbackDays, Func<DateTime> availableDate)
         {
             var fetched = true;
             foreach (var date in FetchDates(processingDate, lookbackDays))
@@ -76,7 +77,23 @@ namespace QuantConnect.DataProcessing
                     fetched &= date != processingDate;
                 }
             }
-            return Flush(availableDate) && fetched;
+            return Flush(availableDate()) && fetched;
+        }
+
+        /// <summary>
+        /// A run of a history rebuild: publishes the saved responses' advice uploaded before the run, whatever its
+        /// day. A daily run fetches only its window, which misses advice Quiver uploads later than that.
+        /// </summary>
+        /// <param name="responses">The live/cnbc responses saved after the history, by the advice day they are for</param>
+        /// <param name="runTime">When the run happens: its advice becomes available the next UTC day</param>
+        /// <returns>False when a file could not be written</returns>
+        public bool RunHistory(IEnumerable<KeyValuePair<DateTime, string>> responses, DateTime runTime)
+        {
+            foreach (var (adviceDate, response) in responses)
+            {
+                AddFetched(response, adviceDate, runTime);
+            }
+            return Flush(runTime.Date.AddDays(1));
         }
 
         /// <summary>
@@ -186,7 +203,7 @@ namespace QuantConnect.DataProcessing
         /// <returns>True on success</returns>
         public bool Flush(DateTime availableDate)
         {
-            var published = _queue.Publish(availableDate, UniverseDate(availableDate), false, QuiverDeliveryQueue.EquityResolver());
+            var published = _queue.Publish(availableDate, UniverseDate(availableDate), false, QuiverEquityMap.Load());
             if (_fetched == 0)
             {
                 Log.Error($"QuiverCNBCDataDownloader.Flush(): No data accumulated; treating run as a failure (likely unable to reach QuiverQuant).");

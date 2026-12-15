@@ -54,7 +54,7 @@ namespace QuantConnect.DataProcessing
                         QuiverCNBCDataDownloader.VendorDataName,
                         () => new QuiverCNBCDataDownloader(destinationDirectory, processedDataDirectory),
                         // Rows become available from the start of the next UTC day, the first universe file live has not read
-                        instance => instance.RunWindow(processingDate, processingDateLookback, DateTime.UtcNow.Date.AddDays(1)));
+                        instance => instance.RunWindow(processingDate, processingDateLookback, () => DateTime.UtcNow.Date.AddDays(1)));
                     break;
                 }
 

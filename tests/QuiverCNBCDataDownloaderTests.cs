@@ -126,9 +126,10 @@ namespace QuantConnect.DataLibrary.Tests
             Deliver(published, Read(published));
             Directory.Delete(_output, true);
 
+            // The advice is not fetched again
             foreach (var day in new[] { "20261209", "20261210", "20261211" })
             {
-                Run(day, "20261207", Advice("Jim Cramer", "catalyst"));
+                Run(day, "20261209", Advice("Steve Weiss", "bearish", "Sell", "MSFT"));
                 Publish();
             }
 
@@ -145,6 +146,59 @@ namespace QuantConnect.DataLibrary.Tests
             RunWindow("20261210", new() { [new(2026, 11, 24)] = [Advice("Jim Cramer", "Late", uploaded: "2026-12-08T15:00:00.000")] });
 
             StringAssert.Contains("Jim Cramer", Read("aapl.csv").Single());
+        }
+
+        [Test]
+        public void HistoryRebuildPublishesAdviceUploadedAMonthLateOnceTheDayAfterItsUpload()
+        {
+            // Aired on 03-06, uploaded on 04-06, past any daily window
+            var responses = new Dictionary<DateTime, string>
+            {
+                [new(2026, 3, 5)] = $"[{Advice("Steve Weiss", "bearish", "Sell", uploaded: "2026-03-05T22:00:00.000")}]",
+                [new(2026, 3, 6)] = $"[{Advice("Jim Cramer", "Late", uploaded: "2026-04-06T15:00:00.000")}]"
+            };
+            for (var day = new DateTime(2026, 3, 6); day <= new DateTime(2026, 4, 8); day = day.AddDays(1))
+            {
+                using var downloader = new QuiverCNBCDataDownloader(Path.Combine(_root, "output"), Path.Combine(_root, "processed"), "token");
+                Assert.IsTrue(downloader.RunHistory(responses, day.AddHours(6)));
+                Publish();
+            }
+
+            CollectionAssert.AreEqual(new[] { "20260307,20260305,1,Steve Weiss,bearish", "20260408,20260306,0,Jim Cramer,Late" },
+                File.ReadAllLines(Path.Combine(_processed, "aapl.csv")));
+            var universe = Directory.GetFiles(Path.Combine(_processed, "universe")).Order()
+                .SelectMany(x => File.ReadAllLines(x).Select(line => $"{Path.GetFileNameWithoutExtension(x)}: {line}"));
+            CollectionAssert.AreEqual(new[] { $"20260309: {Sid},AAPL,20260305,1,Steve Weiss,bearish", $"20260408: {Sid},AAPL,20260306,0,Jim Cramer,Late" }, universe);
+        }
+
+        [Test]
+        public void RunThatCrossesMidnightPublishesForTheDayAfterItEnds()
+        {
+            // Sunday 23:55 UTC: each request takes a minute, so the window is fetched on Monday
+            using var downloader = new ClockDownloader(Path.Combine(_root, "output"), Path.Combine(_root, "processed"),
+                new DateTime(2026, 12, 13, 23, 55, 0), Advice("Jim Cramer", "catalyst"));
+
+            Assert.IsTrue(downloader.RunWindow(Parse("20261213"), 0, () => downloader.Now.Date.AddDays(1)));
+
+            // Live read Monday's file at its start
+            StringAssert.StartsWith("20261215,", Read("aapl.csv").Single());
+            CollectionAssert.AreEqual(new[] { "20261215.csv" }, UniverseFiles());
+        }
+
+        /// <summary>
+        /// Answers the window's last day with advice, a minute per request
+        /// </summary>
+        private class ClockDownloader(string output, string processed, DateTime now, string advice)
+            : QuiverCNBCDataDownloader(output, processed, "token")
+        {
+            public DateTime Now { get; private set; } = now;
+
+            public override bool Run(DateTime processDate)
+            {
+                Now = Now.AddMinutes(1);
+                AddFetched(processDate == new DateTime(2026, 12, 13) ? $"[{advice}]" : "[]", processDate);
+                return true;
+            }
         }
 
         [Test]
@@ -174,7 +228,7 @@ namespace QuantConnect.DataLibrary.Tests
         {
             using var downloader = new FailingDownloader(Path.Combine(_root, "output"), Path.Combine(_root, "processed"), Parse("20261208"), Advice("Jim Cramer", "catalyst"));
 
-            Assert.IsFalse(downloader.RunWindow(Parse("20261208"), 0, Parse("20261209")));
+            Assert.IsFalse(downloader.RunWindow(Parse("20261208"), 0, () => Parse("20261209")));
             Assert.AreEqual(1, Read("aapl.csv").Length);
         }
 
@@ -183,7 +237,7 @@ namespace QuantConnect.DataLibrary.Tests
         {
             using var downloader = new FailingDownloader(Path.Combine(_root, "output"), Path.Combine(_root, "processed"), DateTime.MinValue, Advice("Jim Cramer", "catalyst"));
 
-            Assert.IsTrue(downloader.RunWindow(Parse("20261208"), 0, Parse("20261209")));
+            Assert.IsTrue(downloader.RunWindow(Parse("20261208"), 0, () => Parse("20261209")));
         }
 
         /// <summary>
