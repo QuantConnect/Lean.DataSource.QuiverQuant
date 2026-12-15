@@ -55,7 +55,7 @@ namespace QuantConnect.DataProcessing
                         () => new QuiverCNBCDataDownloader(destinationDirectory, processedDataDirectory),
                         instance =>
                         {
-                            for (var date = processingStartDate; date <= processingDate; date = date.AddDays(1))
+                            foreach (var date in QuiverCNBCDataDownloader.FetchDates(processingDate, processingDateLookback))
                             {
                                 if (!instance.Run(date))
                                 {

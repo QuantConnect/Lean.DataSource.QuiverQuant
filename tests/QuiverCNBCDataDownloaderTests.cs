@@ -170,30 +170,54 @@ namespace QuantConnect.DataLibrary.Tests
         [Test]
         public void WeekendRowsGoToMondaysUniverseFile()
         {
-            var timeProvider = new ManualTimeProvider(new DateTime(2026, 12, 11, 1, 0, 0));
-            var live = CreateLiveEnumerator(true, new DateTime(2026, 12, 11, 1, 0, 0), timeProvider);
+            var timeProvider = new ManualTimeProvider(new DateTime(2026, 12, 12, 1, 0, 0));
+            var live = CreateLiveEnumerator(true, new DateTime(2026, 12, 12, 1, 0, 0), timeProvider);
             var received = ReadLive(live);
-
-            // Friday's run, a second run on Friday, then Saturday's and Sunday's, each finding new advice
-            Run("20261212", "20261210", Advice("Jim Cramer", "catalyst"));
-            Publish();
-            Run("20261212", "20261211", Advice("Steve Weiss", "bearish", "Sell"));
-            Publish();
-            Run("20261213", "20261211", Advice("Steve Weiss", "bearish", "Sell"));
-            Publish();
-            Run("20261214", "20261212", Advice("Josh Brown", "upgrade"));
-            Publish();
-            foreach (var time in new[] { new DateTime(2026, 12, 12, 1, 0, 0), new DateTime(2026, 12, 13, 1, 0, 0), new DateTime(2026, 12, 14, 1, 0, 0) })
+            var advice = new Dictionary<DateTime, string[]>
             {
-                timeProvider.SetCurrentTimeUtc(time);
+                [new(2026, 12, 10)] = [Advice("Jim Cramer", "catalyst")],
+                [new(2026, 12, 11)] = [Advice("Steve Weiss", "bearish", "Sell")],
+                [new(2026, 12, 12)] = [Advice("Josh Brown", "upgrade")]
+            };
+
+            // Friday's run, then a second one that finds late advice of Thursday's
+            RunWindow("20261212", advice);
+            Publish();
+            advice[new(2026, 12, 10)] = [.. advice[new(2026, 12, 10)], Advice("Mike Khouw", "options")];
+            RunWindow("20261212", advice);
+            Publish();
+            // Saturday's run, then Sunday's, which finds Monday's file delivered and leaves its advice to Monday's run
+            RunWindow("20261213", advice);
+            Publish();
+            RunWindow("20261214", advice);
+            Publish();
+            RunWindow("20261215", advice);
+            Publish();
+            foreach (var day in new[] { 13, 14, 15 })
+            {
+                timeProvider.SetCurrentTimeUtc(new DateTime(2026, 12, day, 1, 0, 0));
                 received.AddRange(ReadLive(live));
             }
 
-            // Ticker rows keep their day; the universe selects all three at Monday's start, before the open
+            // Ticker rows keep their day; the universe selects Friday's and Saturday's at Monday's start, before the open
             var folder = Path.Combine(_root, "data", "alternative", "quiver", "cnbc");
-            CollectionAssert.AreEqual(new[] { "20261212", "20261213", "20261214" }, File.ReadAllLines(Path.Combine(folder, "aapl.csv")).Select(x => x[..8]));
-            CollectionAssert.AreEqual(new[] { "20261214.csv" }, Directory.GetFiles(Path.Combine(folder, "universe")).Select(Path.GetFileName));
-            CollectionAssert.AreEqual(new[] { "20261214 00:00: Jim Cramer, Josh Brown, Steve Weiss" }, received);
+            CollectionAssert.AreEqual(new[] { "20261212", "20261213", "20261213", "20261215" }, File.ReadAllLines(Path.Combine(folder, "aapl.csv")).Select(x => x[..8]));
+            CollectionAssert.AreEqual(new[] { "20261214.csv", "20261215.csv" }, Directory.GetFiles(Path.Combine(folder, "universe")).Select(Path.GetFileName).OrderBy(x => x));
+            CollectionAssert.AreEqual(new[] { "20261214 00:00: Jim Cramer, Mike Khouw, Steve Weiss", "20261215 00:00: Josh Brown" }, received);
+        }
+
+        /// <summary>
+        /// A run through the window the processing fetches, with the configured look-back of 0
+        /// </summary>
+        private void RunWindow(string availableDate, Dictionary<DateTime, string[]> advice)
+        {
+            using var downloader = new QuiverCNBCDataDownloader(Path.Combine(_root, "output"), Path.Combine(_root, "processed"), "token");
+            foreach (var fetched in QuiverCNBCDataDownloader.FetchDates(Parse(availableDate).AddDays(-2), 0))
+            {
+                downloader.AddFetched($"[{string.Join(",", advice.GetValueOrDefault(fetched) ?? [])}]", fetched);
+            }
+            Assert.IsTrue(downloader.Flush(Parse(availableDate)));
+            Assert.IsTrue(downloader.ProcessUniverse(Parse(availableDate)));
         }
 
         private void Run(string availableDate, string adviceDate, params string[] advice)
