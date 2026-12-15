@@ -225,9 +225,10 @@ namespace QuantConnect.DataProcessing
             .Replace("-", ".");
 
         /// <summary>
-        /// A trade's row without its upload date, which Quiver resets when it re-uploads a trade
+        /// What identifies a trade in its row: filing, trade date, member, direction and amount. Quiver resets the
+        /// upload date and may reformat other columns when it re-uploads a trade
         /// </summary>
-        private static string Identity(string row) => row[(row.IndexOf(',') + 1)..];
+        private static string Identity(string row) => string.Join(",", row.Split(',').Skip(1).Take(6));
 
         private static readonly Lazy<SecurityExchangeHours> _exchangeHours =
             new(() => MarketHoursDatabase.FromDataFolder().GetExchangeHours(Market.USA, null, SecurityType.Equity));

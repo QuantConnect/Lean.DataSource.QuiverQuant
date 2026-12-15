@@ -235,6 +235,17 @@ namespace QuantConnect.DataLibrary.Tests
         }
 
         [Test]
+        public void DailyRunSkipsADeliveredTradeQuiverReformatted()
+        {
+            Deliver("aapl.csv", Line("20261209", "20261208", "20261205", "Jane Doe").Replace(",5.0,", ",5,"));
+            Deliver(Path.Combine("universe", "20261209.csv"), $"{Sid},AAPL,{Row("20261208", "20261205", "Jane Doe").Replace(",5.0,", ",5,")}");
+
+            Process("20261211", Trade("2026-12-05", "2026-12-10", "2026-12-10", "Jane Doe"));
+
+            Assert.IsFalse(File.Exists(Path.Combine(_output, "aapl.csv")));
+        }
+
+        [Test]
         public void DailyRunWritesNothingWhenEveryTradeIsDelivered()
         {
             Deliver("aapl.csv", Line("20261209", "20261208", "20261205", "Jane Doe"));
