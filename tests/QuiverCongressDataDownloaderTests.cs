@@ -374,6 +374,20 @@ namespace QuantConnect.DataLibrary.Tests
             StringAssert.StartsWith("FI ", universe.Single(x => x.Contains("John Roe")));
         }
 
+        [TestCase("2020-07-26", "2025-05-20")]
+        [TestCase("2025-05-20", "2020-07-26")]
+        public void TradeLabeledTwiceGoesToTheCompanyOfItsFirstLabel(string first, string second)
+        {
+            AddMapFile("prdo", "19980129,ceco", "20200102,ceco", "20501231,prdo");
+            AddMapFile("ceco", "19980102,cece", "20220105,cece", "20501231,ceco");
+            Process("20261214", Trade("2020-01-06", first, first, "Jane Doe", "CECO", "2020-01-03"),
+                Trade("2020-01-06", second, second, "Jane Doe", "CECO", "2020-01-03"));
+
+            StringAssert.StartsWith("CECO ", Directory.GetFiles(Path.Combine(_output, "universe")).SelectMany(File.ReadAllLines).Single());
+            Assert.AreEqual(1, Read(_output, "prdo.csv").Length);
+            CollectionAssert.DoesNotContain(OutputFiles(), "cece.csv");
+        }
+
         [Test]
         public void TradeListedUnderTwoTickersOfItsCompanyIsWrittenOnce()
         {
