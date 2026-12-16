@@ -99,7 +99,7 @@ namespace QuantConnect.DataLibrary.Tests
             CollectionAssert.IsEmpty(UniverseFiles());
             Publish();
 
-            // The next run's response no longer has it: it comes from the pending file
+            // The next run's response no longer has it: it comes from the ledger
             Run("20261210", "20261209", Advice("Jim Cramer", "catalyst", "Hold", "MSFT"));
             CollectionAssert.AreEqual(new[] { $"{Sid},AAPL,20261208,1,Steve Weiss,bearish" }, Read(Path.Combine("universe", "20261210.csv")));
         }
