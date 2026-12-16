@@ -375,6 +375,18 @@ namespace QuantConnect.DataLibrary.Tests
         }
 
         [Test]
+        public void TradeListedUnderTwoTickersOfItsCompanyIsWrittenOnce()
+        {
+            AddMapFile("lhx", "19980102,hrs", "20190630,hrs", "20501231,lhx");
+            Process("20261214", Trade("2018-06-08", "2025-05-20", "2025-05-20", "Ro Khanna", "HRS", "2018-05-08"),
+                Trade("2018-06-08", "2025-05-20", "2025-05-20", "Ro Khanna", "LHX", "2018-05-08"));
+
+            Assert.AreEqual(1, Read(_output, "hrs.csv").Length);
+            CollectionAssert.DoesNotContain(OutputFiles(), "lhx.csv");
+            Assert.AreEqual(1, Directory.GetFiles(Path.Combine(_output, "universe")).SelectMany(File.ReadAllLines).Count());
+        }
+
+        [Test]
         public void ReuploadOfAnOldUniverseOnlyTradeAddsNothing()
         {
             // The old ASX was delisted in April 2018 and another company took ASX the next day

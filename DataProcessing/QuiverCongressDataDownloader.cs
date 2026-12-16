@@ -148,9 +148,9 @@ namespace QuantConnect.DataProcessing
                     return (Date: x.UploadDate.Value, Trade: x, Labeled: labeled);
                 })
                 .Where(x => x.Date < today)
-                // Quiver can list a trade under several upload dates or formats: a ticker file holds it once, on its
-                // earliest date
-                .GroupBy(x => (Normalize(x.Trade.Ticker), Identity(x.Trade.ToString())))
+                // Quiver can list a trade under several upload dates or formats, or under two tickers of its company:
+                // it is written once, on its earliest date
+                .GroupBy(x => (map.Find(Normalize(x.Trade.Ticker), MapDate(x.Trade), x.Labeled)?.Sid ?? Normalize(x.Trade.Ticker), Identity(x.Trade.ToString())))
                 .Select(x => x.MinBy(y => y.Date))
                 .GroupBy(x => x.Date, x => (x.Trade, x.Labeled))
                 .OrderBy(x => x.Key)
