@@ -60,7 +60,7 @@ namespace QuantConnect.DataProcessing
             _processedFolder = Path.Combine(processedDataDirectory, VendorName, VendorDataName);
             _destinationFolder = Directory.CreateDirectory(Path.Combine(destinationFolder, VendorName, VendorDataName)).FullName;
             _universeFolder = Directory.CreateDirectory(Path.Combine(_destinationFolder, "universe")).FullName;
-            _queue = new QuiverDeliveryQueue(_destinationFolder, _processedFolder, Identity);
+            _queue = new QuiverDeliveryQueue(_destinationFolder, _processedFolder, RowDate, Identity);
         }
 
         /// <summary>
@@ -173,8 +173,8 @@ namespace QuantConnect.DataProcessing
                         invalidTickers.Add($"{ticker} {MapDate(congressTrade):yyyyMMdd}");
                     }
 
-                    // A subscription reads the file of its company's ticker on the row's day; a delisted company has none
-                    if ((issuer == null ? ticker : issuer.Ticker(processDate)) is { } file)
+                    var file = map.FileTicker(ticker, issuer, processDate);
+                    if (file != null)
                     {
                         if (!congressTradesByTicker.TryGetValue(file, out var tickerRows))
                         {
@@ -183,9 +183,10 @@ namespace QuantConnect.DataProcessing
                         tickerRows.Add($"{processDate:yyyyMMdd},{curRow}");
                     }
 
+                    var universeDate = UniverseDate(processDate);
+                    _queue.AddDelivered(ticker, curRow, MapDate(congressTrade), labeled, issuer?.Sid, file, processDate, issuer == null ? null : universeDate);
                     if (issuer != null)
                     {
-                        var universeDate = UniverseDate(processDate);
                         if (!universeRowsByDate.TryGetValue(universeDate, out var universeRows))
                         {
                             universeRowsByDate[universeDate] = universeRows = [];
@@ -202,6 +203,7 @@ namespace QuantConnect.DataProcessing
             }
 
             congressTradesByTicker.DoForEach(kvp => SaveContentToFile(_destinationFolder, kvp.Key, kvp.Value));
+            _queue.WriteLedger();
             Log.Trace($"QuiverCongressDataDownloader.Run(): Coverage: {congressTradesByTicker.Count} securities. Start Date: {congressTradesByDate.Keys.FirstOrDefault():yyyyMMdd}");
             Log.Trace($"QuiverCongressDataDownloader.Run(): Finished in {stopwatch.Elapsed.ToStringInvariant(null)}");
             return true;
@@ -243,6 +245,15 @@ namespace QuantConnect.DataProcessing
         /// upload date and may reformat other columns when it re-uploads a trade
         /// </summary>
         private static string Identity(string row) => string.Join(",", row.Split(',').Skip(1).Take(6));
+
+        /// <summary>
+        /// The date a row's ticker named its company: the trade's, else its filing's
+        /// </summary>
+        private static DateTime? RowDate(string row)
+        {
+            var columns = row.Split(',');
+            return QuiverDeliveryQueue.ParseDate(columns[2]) is { Year: > 1 } traded ? traded : QuiverDeliveryQueue.ParseDate(columns[1]);
+        }
 
         private static readonly Lazy<SecurityExchangeHours> _exchangeHours =
             new(() => MarketHoursDatabase.FromDataFolder().GetExchangeHours(Market.USA, null, SecurityType.Equity));

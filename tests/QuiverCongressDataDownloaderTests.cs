@@ -233,7 +233,7 @@ namespace QuantConnect.DataLibrary.Tests
             Process("20261212", trades);
             Assert.IsFalse(File.Exists(Path.Combine(_output, "kal.csv")));
             CollectionAssert.IsEmpty(UniverseFiles(_output));
-            StringAssert.Contains("John Roe", Read(_output, QuiverDeliveryQueue.PendingFileName).Single());
+            CollectionAssert.IsEmpty(OutputFiles());
         }
 
         [Test]
@@ -265,8 +265,7 @@ namespace QuantConnect.DataLibrary.Tests
             Publish();
 
             Process("20261217", trades);
-            CollectionAssert.IsEmpty(Directory.GetFiles(_output, "*.csv", SearchOption.AllDirectories).Where(x => !x.EndsWith(QuiverDeliveryQueue.PendingFileName)));
-            CollectionAssert.IsEmpty(Read(_output, QuiverDeliveryQueue.PendingFileName));
+            CollectionAssert.IsEmpty(OutputFiles());
             Publish();
 
             // Past the fetch window and the reconciliation, and refetched then, the universe-only trade stays OLDCO's alone
@@ -286,7 +285,7 @@ namespace QuantConnect.DataLibrary.Tests
             string[] trades = [Trade("2026-12-07", "2026-12-08", "2026-12-08", "John Roe")];
             Process("20261209", trades);
 
-            // Only one output is published: the pending file is lost
+            // Only one output is published: the ledger is lost
             var published = tickerFilePublished ? "aapl.csv" : Path.Combine("universe", "20261209.csv");
             Deliver(published, Read(_output, published));
             Directory.Delete(_output, true);
@@ -383,12 +382,12 @@ namespace QuantConnect.DataLibrary.Tests
             AddMapFile("ase", "19980102,ase", "20180429,ase", "20501231,asx");
             Process("20180825", Trade("2018-08-20", "2018-08-20", "2018-08-20", "Jane Doe", "ASX", "2017-08-14"));
             StringAssert.StartsWith("ASX R735QTJ8XC9X,ASX,", Read(_output, Path.Combine("universe", "20180821.csv")).Single());
-            CollectionAssert.IsEmpty(Directory.GetFiles(_output, "*.csv"));
+            CollectionAssert.AreEqual(new[] { "20180821.csv" }, OutputFiles());
             Directory.CreateDirectory(_processed);
             Publish();
 
             Process("20261216", Trade("2018-08-20", "2026-12-15", "2026-12-15", "Jane Doe", "ASX", "2017-08-14"));
-            CollectionAssert.IsEmpty(Directory.GetFiles(_output, "*.csv", SearchOption.AllDirectories).Where(x => !x.EndsWith(QuiverDeliveryQueue.PendingFileName)));
+            CollectionAssert.IsEmpty(OutputFiles());
         }
 
         private void AddMapFile(string ticker, params string[] rows)
@@ -582,6 +581,12 @@ namespace QuantConnect.DataLibrary.Tests
                 Publish();
             }
         }
+
+        /// <summary>
+        /// The run's ticker and universe files
+        /// </summary>
+        private string[] OutputFiles() =>
+            [.. Directory.GetFiles(_output, "*.csv", SearchOption.AllDirectories).Select(Path.GetFileName).Where(x => !x.StartsWith('_'))];
 
         private string[] DeliveredUniverse() => Directory.GetFiles(Path.Combine(_processed, "universe")).SelectMany(File.ReadAllLines).ToArray();
 
