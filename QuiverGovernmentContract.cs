@@ -45,6 +45,11 @@ namespace QuantConnect.DataSource
         ///     Total dollars obligated under the given contract
         /// </summary>
         public decimal Amount { get; set; }
+
+        /// <summary>
+        /// Date of the contract action
+        /// </summary>
+        public DateTime ActionDate { get; set; }
         
         /// <summary>
         /// The time the data point ends at and becomes available to the algorithm
@@ -93,6 +98,7 @@ namespace QuantConnect.DataSource
                 Description = csv[1],
                 Agency = csv[2],
                 Amount = Parse.Decimal(csv[3]),
+                ActionDate = Parse.DateTimeExact(csv[4], "yyyyMMdd"),
                 Time = parsedDate,
             };
         }
@@ -112,6 +118,7 @@ namespace QuantConnect.DataSource
                 Description = Description,
                 Agency = Agency,
                 Amount = Amount,
+                ActionDate = ActionDate,
             };
         }
 
@@ -124,7 +131,8 @@ namespace QuantConnect.DataSource
             var niceString = Data.OfType<QuiverGovernmentContract>().Select(data => $"{Symbol}:: " +
                 $"Description: {data.Description} " +
                 $"Agency: {data.Agency} " +
-                $"Amount: {data.Amount}");
+                $"Amount: {data.Amount} " +
+                $"ActionDate: {data.ActionDate:yyyyMMdd}");
             return $"{Time:yyyyMMdd}: [{string.Join(",", niceString)}]";
         }
 

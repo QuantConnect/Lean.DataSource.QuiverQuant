@@ -69,18 +69,8 @@ namespace QuantConnect.DataProcessing
 
                     RunDownloader(
                         QuiverGovernmentContractDownloader.VendorDataName,
-                        () => new QuiverGovernmentContractDownloader(),
-                        instance =>
-                        {
-                            var success = instance.Run(processingDate);
-                            if (!success)
-                            {
-                                Log.Error($"QuantConnect.DataProcessing.Program.Main(): Failed to download/process " +
-                                    $"{VendorName} {QuiverGovernmentContractDownloader.VendorDataName} data for date: {processingDate:yyyy-MM-dd}");
-                            }
-                            instance.ProcessUniverse();
-                            return true;
-                        });
+                        () => new QuiverGovernmentContractDownloader(destinationDirectory, processedDataDirectory),
+                        instance => instance.RunWindow(processingDate, processingDateLookback, datasetStartDate, () => DateTime.UtcNow.Date));
                     break;
                 }
 
