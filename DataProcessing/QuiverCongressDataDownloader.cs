@@ -176,18 +176,20 @@ namespace QuantConnect.DataProcessing
                         invalidTickers.Add($"{ticker} {MapDate(congressTrade):yyyyMMdd}");
                     }
 
-                    var file = map.FileTicker(ticker, issuer, processDate);
+                    // Another company still reads a ticker's file on the day it hands the ticker over
+                    var tickerDate = issuer != null && map.IsHandoff(issuer, processDate) ? processDate.AddDays(1) : processDate;
+                    var file = map.FileTicker(ticker, issuer, tickerDate);
                     if (file != null)
                     {
                         if (!congressTradesByTicker.TryGetValue(file, out var tickerRows))
                         {
                             congressTradesByTicker[file] = tickerRows = [];
                         }
-                        tickerRows.Add($"{processDate:yyyyMMdd},{curRow}");
+                        tickerRows.Add($"{tickerDate:yyyyMMdd},{curRow}");
                     }
 
                     var universeDate = UniverseDate(processDate);
-                    _queue.AddDelivered(ticker, curRow, MapDate(congressTrade), labeled, issuer?.Sid, file, processDate, issuer == null ? null : universeDate, aliases);
+                    _queue.AddDelivered(ticker, curRow, MapDate(congressTrade), labeled, issuer?.Sid, file, tickerDate, issuer == null ? null : universeDate, aliases);
                     if (issuer != null)
                     {
                         if (!universeRowsByDate.TryGetValue(universeDate, out var universeRows))

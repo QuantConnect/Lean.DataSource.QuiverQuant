@@ -434,6 +434,18 @@ namespace QuantConnect.DataLibrary.Tests
             CollectionAssert.IsEmpty(OutputFiles());
         }
 
+        [Test]
+        public void FirstBuildSkipsTheDayAnotherCompanyHandsItsTickerOver()
+        {
+            AddMapFile("bn", "19980102,bam", "20221209,bam", "20501231,bn");
+            AddMapFile("bam", "20221201,bamw", "20221209,bamw", "20501231,bam");
+            // Available on December 10
+            Process("20261214", Trade("2022-12-08", "2022-12-10", "2022-12-10", "Jane Doe", "BAMW", "2022-12-02"));
+
+            StringAssert.StartsWith("20221211,", Read(_output, "bam.csv").Single());
+            Assert.AreEqual(1, Read(_output, Path.Combine("universe", "20221211.csv")).Length);
+        }
+
         private void AddMapFile(string ticker, params string[] rows)
         {
             using var zip = ZipFile.Open(Path.Combine(_root, "data", "equity", "usa", "map_files", "map_files_20261128.zip"), ZipArchiveMode.Update);
