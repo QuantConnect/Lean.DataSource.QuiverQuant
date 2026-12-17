@@ -152,10 +152,10 @@ namespace QuantConnect.DataProcessing
                 // date and by its first label, as a later one can mean another company
                 .GroupBy(x => (Normalize(x.Trade.Ticker), Identity(x.Trade.ToString())))
                 .Select(x => x.MinBy(y => (y.Date, y.Labeled)))
-                // And under two tickers of its company
+                // And under two tickers of its company: the ledger keeps the others, which a later label can give another one
                 .GroupBy(x => (map.Find(Normalize(x.Trade.Ticker), MapDate(x.Trade), x.Labeled)?.Sid ?? Normalize(x.Trade.Ticker), Identity(x.Trade.ToString())))
-                .Select(x => x.MinBy(y => (y.Date, y.Labeled)))
-                .GroupBy(x => x.Date, x => (x.Trade, x.Labeled))
+                .Select(x => (First: x.MinBy(y => (y.Date, y.Labeled)), Aliases: x.Select(y => Normalize(y.Trade.Ticker)).ToList()))
+                .GroupBy(x => x.First.Date, x => (x.First.Trade, x.First.Labeled, x.Aliases))
                 .OrderBy(x => x.Key)
                 .ToDictionary(x => x.Key, x => x.ToList());
             Log.Trace($"QuiverCongressDataDownloader.Run(): First build: {congressTradesByDate.Sum(x => x.Value.Count)} trades");
@@ -165,7 +165,7 @@ namespace QuantConnect.DataProcessing
             var universeRowsByDate = new Dictionary<DateTime, List<string>>();
             foreach (var (processDate, dayTrades) in congressTradesByDate)
             {
-                foreach (var (congressTrade, labeled) in dayTrades)
+                foreach (var (congressTrade, labeled, aliases) in dayTrades)
                 {
                     var ticker = Normalize(congressTrade.Ticker);
                     var curRow = congressTrade.ToString();
@@ -187,7 +187,7 @@ namespace QuantConnect.DataProcessing
                     }
 
                     var universeDate = UniverseDate(processDate);
-                    _queue.AddDelivered(ticker, curRow, MapDate(congressTrade), labeled, issuer?.Sid, file, processDate, issuer == null ? null : universeDate);
+                    _queue.AddDelivered(ticker, curRow, MapDate(congressTrade), labeled, issuer?.Sid, file, processDate, issuer == null ? null : universeDate, aliases);
                     if (issuer != null)
                     {
                         if (!universeRowsByDate.TryGetValue(universeDate, out var universeRows))

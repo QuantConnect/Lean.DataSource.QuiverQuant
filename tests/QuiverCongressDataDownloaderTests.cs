@@ -388,6 +388,24 @@ namespace QuantConnect.DataLibrary.Tests
             CollectionAssert.DoesNotContain(OutputFiles(), "cece.csv");
         }
 
+        [TestCase("PRDO", "CECO")]
+        [TestCase("CECO", "PRDO")]
+        public void TradeUnderTwoTickersKeepsItsCompanyWhenOneIsLabeledAgain(string first, string second)
+        {
+            AddMapFile("prdo", "19980129,ceco", "20200102,ceco", "20501231,prdo");
+            AddMapFile("ceco", "19980102,cece", "20220105,cece", "20501231,ceco");
+            Directory.CreateDirectory(_processed);
+            Process("20250516", Trade("2020-01-06", "2020-07-26", "2020-07-26", "Jane Doe", first, "2020-01-03"),
+                Trade("2020-01-06", "2020-07-26", "2020-07-26", "Jane Doe", second, "2020-01-03"));
+            Publish();
+            Process("20250521", Trade("2020-01-06", "2025-05-20", "2025-05-20", "Jane Doe", "CECO", "2020-01-03"));
+            Publish();
+
+            StringAssert.StartsWith("CECO ", Directory.GetFiles(Path.Combine(_processed, "universe")).SelectMany(File.ReadAllLines).Single());
+            Assert.AreEqual(1, Read(_processed, "prdo.csv").Length);
+            Assert.IsFalse(File.Exists(Path.Combine(_processed, "cece.csv")));
+        }
+
         [Test]
         public void TradeListedUnderTwoTickersOfItsCompanyIsWrittenOnce()
         {
