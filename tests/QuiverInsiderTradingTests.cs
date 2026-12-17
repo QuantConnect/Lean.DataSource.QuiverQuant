@@ -63,7 +63,7 @@ namespace QuantConnect.DataLibrary.Tests
             Assert.AreEqual(new DateTime(2026, 5, 7), result.Time);
             Assert.AreEqual(new DateTime(2026, 5, 8), result.EndTime);
             Assert.AreEqual(new DateTime(2026, 5, 7), result.Date);
-            Assert.AreEqual(new DateTime(2026, 5, 6, 9, 30, 0), result.FileDate);
+            Assert.AreEqual(new DateTime(2026, 5, 7, 9, 30, 0), result.FileDate);
             Assert.AreEqual(TransactionCode.Purchase, result.TransactionCode);
             Assert.AreEqual(150.25m, result.PricePerShare);
             Assert.AreEqual(100m, result.Shares);
@@ -78,10 +78,10 @@ namespace QuantConnect.DataLibrary.Tests
             Assert.IsNull(result.IsOther);
         }
 
-        // The downloader leaves csv[1] (fileDate) empty when the filing is on the upload day or its date is unknown
-        [TestCase("20260508,,20260507,S,275,1534,13366,D,D,Jane Doe,CFO,,T,,", TestName = "Reader_EmptyFileDateFallsBackToUploadedDate")]
-        [TestCase("20260508,,20260507,P,150.25,100,500,A,D,CEO,T,T,F,", TestName = "Reader_EmptyFileDateFallsBackToUploadedDateInLegacyRow")]
-        public void Reader_EmptyFileDateFallsBackToUploadedDate(string line)
+        // Rows written before every row carried its filing time left csv[1] (fileDate) empty
+        [TestCase("20260508,,20260507,S,275,1534,13366,D,D,Jane Doe,CFO,,T,,", TestName = "Reader_EmptyFileDateFallsBackToAvailableDate")]
+        [TestCase("20260508,,20260507,P,150.25,100,500,A,D,CEO,T,T,F,", TestName = "Reader_EmptyFileDateFallsBackToAvailableDateInLegacyRow")]
+        public void Reader_EmptyFileDateFallsBackToAvailableDate(string line)
         {
             var symbol = new Symbol(SecurityIdentifier.Parse("AAPL R735QTJ8XC9X"), "AAPL");
             var config = CreateConfig(symbol);
@@ -96,12 +96,12 @@ namespace QuantConnect.DataLibrary.Tests
         }
 
         [Test]
-        public void Reader_EmptyDateFallsBackToUploadedMinusOne()
+        public void Reader_EmptyDateFallsBackToAvailableMinusOne()
         {
             var symbol = new Symbol(SecurityIdentifier.Parse("AAPL R735QTJ8XC9X"), "AAPL");
             var config = CreateConfig(symbol);
             var factory = new QuiverInsiderTrading();
-            // csv[2] (Date) is empty — Reader falls back to uploadedDate.AddDays(-1)
+            // csv[2] (Date) is empty — Reader falls back to the available date minus one
             var line = "20260508,,,,,1717,40879,,,Jane Doe,,,,,";
 
             var result = (QuiverInsiderTrading)factory.Reader(config, line, new DateTime(2026, 5, 8), false);
@@ -131,6 +131,18 @@ namespace QuantConnect.DataLibrary.Tests
             Assert.IsNull(result.IsOfficer);
             Assert.IsNull(result.IsTenPercentOwner);
             Assert.IsNull(result.IsOther);
+        }
+
+        [Test]
+        public void UniverseReader_ReturnsTheWrittenFilingTime()
+        {
+            var factory = new QuiverInsiderTradingUniverse();
+            var line = "AAPL R735QTJ8XC9X,AAPL,20260507093000,20260507,P,150.25,100,500,A,D,John Smith,CEO,T,T,F,";
+
+            var result = (QuiverInsiderTradingUniverse)factory.Reader(null, line, new DateTime(2026, 5, 8), false);
+
+            Assert.AreEqual(new DateTime(2026, 5, 7, 9, 30, 0), result.FileDate);
+            Assert.AreEqual(new DateTime(2026, 5, 8), result.EndTime);
         }
 
         [Test]
@@ -200,6 +212,23 @@ namespace QuantConnect.DataLibrary.Tests
             Assert.AreEqual(true, result.IsOfficer);
             Assert.AreEqual(false, result.IsTenPercentOwner);
             Assert.AreEqual(false, result.IsOther);
+        }
+
+        // Issue #12: rows of another layout left in the 2026-07-31 files
+        [Test]
+        public void ReadersSkipRowsOfAnotherLayoutAndReadTheNextOne()
+        {
+            var symbol = new Symbol(SecurityIdentifier.Parse("AAPL R735QTJ8XC9X"), "AAPL");
+            var factory = new QuiverInsiderTrading();
+            var universeFactory = new QuiverInsiderTradingUniverse();
+
+            Assert.IsNull(factory.Reader(CreateConfig(symbol), "20260731,Example Person,100,10,150", new DateTime(2026, 7, 31), false));
+            Assert.IsNull(universeFactory.Reader(null, "AAPL R735QTJ8XC9X,AAPL,Example Person,100,10,150", new DateTime(2026, 7, 31), false));
+
+            var row = (QuiverInsiderTrading)factory.Reader(CreateConfig(symbol), "20260801,,20260730,P,150.25,100,500,A,D,John Smith,CEO,T,T,F,", new DateTime(2026, 8, 1), false);
+            var universeRow = (QuiverInsiderTradingUniverse)universeFactory.Reader(null, "AAPL R735QTJ8XC9X,AAPL,,20260730,P,150.25,100,500,A,D,John Smith,CEO,T,T,F,", new DateTime(2026, 8, 1), false);
+            Assert.AreEqual("John Smith", row.Name);
+            Assert.AreEqual("John Smith", universeRow.Name);
         }
 
         private static SubscriptionDataConfig CreateConfig(Symbol symbol)
