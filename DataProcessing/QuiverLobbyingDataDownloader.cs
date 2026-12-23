@@ -16,13 +16,9 @@
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Globalization;
 using System.IO;
-using System.Linq;
 using Newtonsoft.Json;
-using QuantConnect.Data.Auxiliary;
 using QuantConnect.DataSource;
-using QuantConnect.Lean.Engine.DataFeeds;
 using QuantConnect.Logging;
 using QuantConnect.Util;
 
@@ -35,9 +31,13 @@ namespace QuantConnect.DataProcessing
     {
         public const string VendorDataName = "lobbying";
 
-        private readonly string _destinationFolder;
-        private readonly string _universeFolder;
-        private readonly string _processedDataDirectory;
+        private readonly QuiverDeliveryQueue _queue;
+
+        /// <summary>
+        /// The fewest days a run fetches back from its processing date, whatever the configuration: a run that is
+        /// skipped or fails leaves its rows to a later run, which finds them only when its window reaches their day
+        /// </summary>
+        public const int MinimumLookbackDays = 7;
 
         /// <summary>
         /// Creates a new instance of <see cref="QuiverLobbying"/>
@@ -48,19 +48,53 @@ namespace QuantConnect.DataProcessing
         public QuiverLobbyingDataDownloader(string destinationFolder, string processedDataDirectory, string apiKey = null)
             : base(100, TimeSpan.FromSeconds(60), apiKey)
         {
-            _destinationFolder = Path.Combine(destinationFolder, VendorName, VendorDataName);
-            _universeFolder = Path.Combine(_destinationFolder, "universe");
-            _processedDataDirectory = Path.Combine(processedDataDirectory, VendorName, VendorDataName);
-
-            Directory.CreateDirectory(_universeFolder);
+            _queue = new QuiverDeliveryQueue(Path.Combine(destinationFolder, VendorName, VendorDataName),
+                Path.Combine(processedDataDirectory, VendorName, VendorDataName),
+                // Quiver's date, the filing's
+                row => QuiverDeliveryQueue.ParseDate(row.Split(',')[^1]));
         }
 
         /// <summary>
-        /// Runs the instance of the object.
+        /// Fetches the window of a processing date and publishes the records
         /// </summary>
-        /// <param name="processDate">date of data to be processed</param>
+        /// <param name="processingDate">The date the run is for</param>
+        /// <param name="lookbackDays">The configured days to fetch before it</param>
+        /// <param name="availableDate">The UTC day the rows become available: the day after the run</param>
+        /// <returns>False when the processing date could not be fetched or a file could not be written</returns>
+        public bool RunWindow(DateTime processingDate, int lookbackDays, Func<DateTime> availableDate)
+        {
+            var fetched = true;
+            foreach (var date in FetchDates(processingDate, lookbackDays))
+            {
+                if (!Run(date))
+                {
+                    Log.Error($"QuiverLobbyingDataDownloader.RunWindow(): Failed to download/process {VendorDataName} data for date: {date:yyyy-MM-dd}");
+                    // The earlier days of the window were fetched by earlier runs too
+                    fetched &= date != processingDate;
+                }
+            }
+            return Flush(availableDate()) && fetched;
+        }
+
+        /// <summary>
+        /// The days a run fetches for a processing date, one request each
+        /// </summary>
+        /// <param name="processingDate">The last day to fetch</param>
+        /// <param name="lookbackDays">The configured days to fetch before it</param>
+        public static IEnumerable<DateTime> FetchDates(DateTime processingDate, int lookbackDays)
+        {
+            for (var date = processingDate.AddDays(-Math.Max(lookbackDays, MinimumLookbackDays)); date <= processingDate; date = date.AddDays(1))
+            {
+                yield return date;
+            }
+        }
+
+        /// <summary>
+        /// Fetches the lobbying records of a date.
+        /// </summary>
+        /// <param name="processDate">The date to fetch</param>
         /// <returns>True if process all downloads successfully</returns>
-        public bool Run(DateTime processDate)
+        public virtual bool Run(DateTime processDate)
         {
             var stopwatch = Stopwatch.StartNew();
             Log.Trace($"QuiverLobbyingDataDownloader.Run(): Start downloading/processing QuiverQuant Lobbying data");
@@ -74,55 +108,15 @@ namespace QuantConnect.DataProcessing
                     return false;
                 }
 
-                var quiverLobbyingData = HttpRequester($"live/lobbying?date_from={processDate.AddDays(-1):yyyyMMdd}&date_to={processDate:yyyyMMdd}").SynchronouslyAwaitTaskResult();
+                // date_to is exclusive
+                var quiverLobbyingData = HttpRequester($"live/lobbying?date_from={processDate:yyyyMMdd}&date_to={processDate.AddDays(1):yyyyMMdd}").SynchronouslyAwaitTaskResult();
                 if (string.IsNullOrWhiteSpace(quiverLobbyingData))
                 {
                     // We've already logged inside HttpRequester
                     return false;
                 }
 
-                var lobbyingByDate = JsonConvert.DeserializeObject<List<RawLobbying>>(quiverLobbyingData, _jsonSerializerSettings);
-                                            
-                var lobbyingByTicker = new Dictionary<string, List<string>>();
-                var universeCsvContents = new List<string>();
-
-                var mapFileProvider = new LocalZipMapFileProvider();
-                mapFileProvider.Initialize(new DefaultDataProvider());
-
-                foreach (var lobbying in lobbyingByDate)
-                {
-                    var ticker = lobbying.Ticker.ToUpperInvariant();
-
-                    if (!lobbyingByTicker.TryGetValue(ticker, out var _))
-                    {
-                        lobbyingByTicker.Add(ticker, new List<string>());
-                    }
-                    
-                    // lobbying.Date == Time; processDate == EndTime
-                    var dateTime = lobbying.Date;
-                    var date = $"{dateTime:yyyyMMdd}";
-
-                    var client = lobbying.Client == null ? null : lobbying.Client.Replace("\n", " ").Replace(",", " ").Trim();
-                    var issue = lobbying.Issue == null ? null : lobbying.Issue.Replace("\n", " ").Replace(",", " ").Trim();
-                    var specificIssue = lobbying.SpecificIssue == null ? null : lobbying.SpecificIssue.Replace("\n", " ").Replace(",", " ").Trim();
-
-                    var curRow = $"{client},{issue},{specificIssue},{lobbying.Amount}";
-                    lobbyingByTicker[ticker].Add($"{date},{curRow}");
-
-                    var sid = SecurityIdentifier.GenerateEquity(ticker, Market.USA, true, mapFileProvider, dateTime);
-                    universeCsvContents.Add($"{sid},{ticker},{curRow}");
-                }
-
-                if (!_canCreateUniverseFiles)
-                {
-                    return false;
-                }
-                else if (universeCsvContents.Any())
-                {
-                    SaveContentToFile(_universeFolder, $"{processDate:yyyyMMdd}", universeCsvContents);
-                }
-
-                lobbyingByTicker.DoForEach(kvp => SaveContentToFile(_destinationFolder, kvp.Key, kvp.Value));
+                AddFetched(quiverLobbyingData);
             }
             catch (Exception e) when (e is not UnauthorizedAccessException)
             {
@@ -135,60 +129,69 @@ namespace QuantConnect.DataProcessing
         }
 
         /// <summary>
-        /// Saves contents to disk, deleting existing zip files
+        /// Accumulates per ticker the records of a live/lobbying response.
         /// </summary>
-        /// <param name="destinationFolder">Final destination of the data</param>
-        /// <param name="name">file name</param>
-        /// <param name="contents">Contents to write</param>
-        private void SaveContentToFile(string destinationFolder, string name, IEnumerable<string> contents)
+        /// <param name="quiverLobbyingData">The response</param>
+        public void AddFetched(string quiverLobbyingData)
         {
-            name = name.ToLowerInvariant();
-            var finalPath = Path.Combine(destinationFolder, $"{name}.csv");
-            string filePath;
-
-            if (destinationFolder.Contains("universe"))
+            foreach (var lobbying in JsonConvert.DeserializeObject<List<RawLobbying>>(quiverLobbyingData, _jsonSerializerSettings))
             {
-                filePath = Path.Combine(_processedDataDirectory, "universe", $"{name}.csv");
+                var client = Clean(lobbying.Client);
+                var issue = Clean(lobbying.Issue);
+                var specificIssue = Clean(lobbying.SpecificIssue);
+                // The row's first column is the day it becomes available, so Quiver's date is kept as the last one
+                _queue.Add(lobbying.Ticker.ToUpperInvariant(), $"{client},{issue},{specificIssue},{lobbying.Amount?.ToStringInvariant()},{lobbying.Date:yyyyMMdd}", lobbying.Date);
             }
-            else
-            {
-                filePath = Path.Combine(_processedDataDirectory, $"{name}.csv");
-            }
-
-            var finalFileExists = File.Exists(filePath);
-
-            var lines = new HashSet<string>(contents);
-            if (finalFileExists)
-            {
-                foreach (var line in File.ReadAllLines(filePath))
-                {
-                    lines.Add(line);
-                }
-            }
-
-            var finalLines = destinationFolder.Contains("universe") ? 
-                lines.OrderBy(x => x.Split(',').First()).ToList() :
-                lines
-                .OrderBy(x => DateTime.ParseExact(x.Split(',').First(), "yyyyMMdd", CultureInfo.InvariantCulture, DateTimeStyles.AdjustToUniversal))
-                .ToList();
-
-            File.WriteAllLines(finalPath, finalLines);
         }
+
+        /// <summary>
+        /// Appends the fetched records that no delivered ticker file holds yet, and adds to the universe the records
+        /// of mapped tickers that no delivered universe file holds yet. Records a run cannot publish wait in the
+        /// ledger for a later run.
+        /// </summary>
+        /// <param name="availableDate">The UTC day the rows become available: the day after the run, since live
+        /// reads a day's universe file from its start and drops rows added to a file it read</param>
+        /// <returns>True on success</returns>
+        public bool Flush(DateTime availableDate) =>
+            // A ticker row ends a day after its first column
+            _queue.Publish(availableDate.AddDays(-1), UniverseDate(availableDate), false, QuiverEquityMap.Load());
+
+        /// <summary>
+        /// The universe file of the rows available on a day. A universe read on Saturday or Sunday is replaced by
+        /// Monday's before the open, so a weekend day's rows go to Monday's file.
+        /// </summary>
+        private static DateTime UniverseDate(DateTime availableDate) => availableDate.DayOfWeek switch
+        {
+            DayOfWeek.Saturday => availableDate.AddDays(2),
+            DayOfWeek.Sunday => availableDate.AddDays(1),
+            _ => availableDate
+        };
+
+        /// <summary>
+        /// A text field on one row of one column
+        /// </summary>
+        private static string Clean(string text) => text?.Replace("\r", " ").Replace("\n", " ").Replace(",", " ").Trim();
 
         private class RawLobbying : QuiverLobbying
         {
             /// <summary>
-            /// The date of the data being consolidated and received
+            /// The date of the data being consolidated and received, parsed from the API's date-only format
             /// </summary>
             [JsonProperty(PropertyName = "Date")]
             [JsonConverter(typeof(DateTimeJsonConverter), "yyyy-MM-dd")]
-            public DateTime Date { get; set; }
+            public new DateTime Date { get; set; }
 
             /// <summary>
             /// The ticker/symbol for the company
             /// </summary>
             [JsonProperty(PropertyName = "Ticker")]
             public string Ticker { get; set; }
+
+            /// <summary>
+            /// The specific issue, as the API names it
+            /// </summary>
+            [JsonProperty(PropertyName = "Specific_Issue")]
+            public new string SpecificIssue { get; set; }
         }
 
     }

@@ -53,6 +53,11 @@ namespace QuantConnect.DataSource
         public decimal? Amount { get; set; }
 
         /// <summary>
+        /// The filing date of the lobbying record. The record becomes available later, at <see cref="EndTime"/>
+        /// </summary>
+        public DateTime Date { get; set; }
+
+        /// <summary>
         /// Time the data became available
         /// </summary>
         public override DateTime EndTime => Time + _period;
@@ -100,6 +105,7 @@ namespace QuantConnect.DataSource
                 Issue = csv[3],
                 SpecificIssue = csv[4],
                 Amount = amout,
+                Date = Parse.DateTimeExact(csv[6], "yyyyMMdd"),
 
                 Symbol = new Symbol(SecurityIdentifier.Parse(csv[0]), csv[1]),
                 Time = date - _period,    // filename date == EndTime
@@ -169,6 +175,7 @@ namespace QuantConnect.DataSource
                 Issue = Issue,
                 SpecificIssue = SpecificIssue,
                 Amount = Amount,
+                Date = Date,
             };
         }
     }
